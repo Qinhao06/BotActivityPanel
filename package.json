@@ -1,0 +1,16 @@
+{
+  "name": "bot-activity-panel",
+  "version": "1.12.1",
+  "private": true,
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node scripts/check.mjs",
+    "bundle": "python3 scripts/bundle.py",
+    "preview": "node scripts/preview.mjs"
+  },
+  "license": "MIT"
+}
