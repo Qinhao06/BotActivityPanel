@@ -44,8 +44,12 @@ function executable() {
 export type Row = Record<string, any>
 export type ReadCli = (...args: string[]) => Promise<Row>
 // These fields can accompany project status in the CLI. Discard them at the JSON boundary.
-const excerpts = new Set(['prompt','lastAsked','lastSaid','lastAssistantMessage','botLatestRequest','toolInput','preview','activity','children','subagentObservation'])
-function metadata(key:string, value:unknown) { return excerpts.has(key) ? undefined : value }
+const excerpts = new Set(['prompt','lastAsked','lastSaid','lastAssistantMessage','toolInput','preview','activity','children','subagentObservation'])
+function metadata(key:string, value:unknown) { if(key==='botLatestRequest') {
+    const r=value as Row
+    return r?.from==='person' && typeof r.text==='string' && !r.hidden && !r.private && !r.internal ? {from:'person',text:r.text.slice(0,220)}:undefined
+  }
+  return excerpts.has(key) ? undefined : value }
 
 export function client(signal: AbortSignal): ReadCli {
   return (...args) => new Promise((resolve, reject) => {
@@ -57,6 +61,7 @@ export function client(signal: AbortSignal): ReadCli {
         try {
           value = JSON.parse(stdout, args[0]==='agent' || args[0]==='worktree' || args[1]==='chats' ? metadata :
             args[1]==='worker-show' && args.includes('--full') ? (key,v)=>
+              key==='startOptions'&&v?.agent==='codex'?{agent:'codex'}:
               ['startOptions','effects','archive','lastError','terminal','lastFailure','residualResources'].includes(key)?undefined:v : undefined)
         } catch { /* handled below */ }
         if (err || value?.ok !== true || !value.result) {

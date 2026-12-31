@@ -16,7 +16,7 @@ const marker = /@"([^"\r\n]+)"|:codex-file-citation\{path="([^"\r\n]+)"[^}\r\n]*
 export function plain(text:string) {
   return text.replace(marker,(_,a,b)=>'〔文件 · '+filename(a||b)+'〕')
 }
-function attachments({item,events}:Source) {
+export function attachments({item,events}:Source) {
   const paths = new Set<string>()
   for (const value of [item.closeNote?.text,item.description,...events.map(e=>e.data?.text)]) {
     if (typeof value!=='string') continue
@@ -33,19 +33,30 @@ function attachments({item,events}:Source) {
   }))
 }
 // Only an attachment explicitly referenced on this item, never a chat-supplied path.
-// Reject aliases, additional directory levels, symlinks and non-PDF content.
-export async function verifiedPdf(path:string,base=root,image=false) {
+// Reject aliases, additional directory levels, symlinks and mismatched content.
+export async function verifiedPdf(path:string,base=root,image=false,reveal=false) {
   if (resolve(path)!==path || dirname(dirname(path))!==base ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(basename(dirname(path))) ||
-      !(image ? /\.(png|jpe?g)$/i : /\.pdf$/i).test(path) || /[\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(path)) return false
+      !(reveal ? /\.(zip|md|html?|log|txt|sha256)$/i : image ? /\.(png|jpe?g)$/i : /\.pdf$/i).test(path) || /[\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(path)) return false
   try {
     if (await realpath(path)!==path) return false
     const file=await open(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW)
     try {
       const st=await file.stat()
       if (!st.isFile() || st.nlink!==1 || st.size<5) return false
+      if(reveal && /\.sha256$/i.test(path)) {
+        // One short, plain checksum record. Never resolve or open a name in it.
+        const target=basename(path).slice(0,-7)
+        if(!target || st.size<64 || st.size>1024 || /[\x7f-\x9f\u200b-\u200f\ufeff]/.test(target)) return false
+        const bytes=Buffer.alloc(st.size+1)
+        if((await file.read(bytes)).bytesRead!==st.size) return false
+        const line=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,st.size))
+        const match=/^[0-9a-f]{64}(?: [ *]([^\x00-\x1f\/\\]+))?(?:\r?\n)?$/i.exec(line)
+        return !!match && (!match[1] || match[1]===target)
+      }
       const bytes=Buffer.alloc(8)
       await file.read(bytes)
+      if(reveal) return /\.zip$/i.test(path)?bytes.toString('hex',0,4)==='504b0304':!bytes.includes(0)
       return image ? (/\.png$/i.test(path)?bytes.toString('hex')==='89504e470d0a1a0a':bytes.toString('hex',0,3)==='ffd8ff') :
         bytes.toString('ascii',0,5)==='%PDF-'
     } finally { await file.close() }
@@ -55,7 +66,7 @@ export async function itemFiles(source:Source) {
   const files=[]
   for (const f of attachments(source)) {
     const image=/\.(png|jpe?g)$/i.test(f.path)
-    const available=process.platform==='darwin' && await verifiedPdf(f.path,root,image)
+    const available=process.platform==='darwin' && await verifiedPdf(f.path,root,image,!image && !/\.pdf$/i.test(f.path))
     files.push({image,key:available?f.key:'',name:f.name.slice(0,300)})
   }
   return files
@@ -64,6 +75,11 @@ export async function openItemFile(source:Source,version:number,key:string,signa
   requireValue(version && source.item.version===version,'事项已变化，请刷新。')
   const file=attachments(source).find(f=>f.key===key)
   if (file && /\.(png|jpe?g)$/i.test(file.path)) return previewImage(file.path,signal)
+  if(file && !/\.pdf$/i.test(file.path)){
+    requireValue(process.platform==='darwin' && await verifiedPdf(file.path,root,false,true),'附件已失效或无法安全定位。')
+    await promisify(execFile)('/usr/bin/open',['-R',file.path],{signal,timeout:8000})
+    return true
+  }
   return openPdf(source,key,signal)
 }
 export async function openPdf(source:Source,key:string,signal:AbortSignal) {
@@ -82,22 +98,28 @@ export function publicMessage(e:Row) {
   return !!s && !/^(?:NO_REPLY|Viewed image(?:\s*\[image\])?|\[image\])$/i.test(s) &&
     !/^(?:─+\s*From:|\[Agent mail\b|\[Orca\b|\[Your (?:MEMORY|SOUL)|Orca:|Subject:|## First run|<environment_context>|<system-reminder>|You are working inside Orca, a multi-agent IDE|::browser-complete|## 当前任务\s|<turn_aborted>)/i.test(s) &&
     !/(?:--dispatch-id\s+ctx_|\[Agent mail\.|orca orchestration\b|\bworker_done\b|\[Payload:|\[Reply:|\[To give this worker|=== AFTER YOU SEND worker_done ===)/i.test(s) &&
+    !/(?:Another language model started to solve|You are a dispatched worker|^You said in chat:|^用户(?:说|回复)[：:]|^\[Your |<\/?(?:environment_context|instructions|system-reminder|developer_instructions|skills_instructions|permissions instructions|turn_aborted|user_instructions)|^#{1,3} (?:AGENTS\.md|Instructions for|当前任务)|^=== TASK ===|^<<<|^>>>)/im.test(s) &&
     !/<\/?(?:think|thinking|analysis|tool_call|tool_result|system|developer)(?:\s|>)/i.test(s)
 }
 
 
 // Prefer exact structured identity. The index is a lookup, never evidence based
 // on the wording of a search hit or the name of a Bot.
-async function indexed(run:ReadCli,item:Row,chatId:string,signal:AbortSignal,images:Map<string,string>) {
+export type Observers={activity:import('./local').Activity;message:(text:string,at:number,turn:string,phase:string)=>void}
+export async function indexed(run:ReadCli,item:Row,chatId:string,signal:AbortSignal,images:Map<string,string>,watch?:Observers) {
   if (!item.owner?.name || !(await run('search','--index-status')).enabled) return
   const ps=await run('worktree','ps')
   const homes=ps.worktrees.filter((w:Row)=>w.botHome && w.hostId==='local' && w.bot===item.owner.name)
   const cwd=homes[0]?.path
   if (homes.length!==1 || !cwd || dirname(cwd)!==join(homedir(),'.orca','bots') || resolve(cwd)!==cwd) return
-  return indexedChat(run,cwd,homes[0].worktreeId,chatId,signal,images)
+  if(typeof homes[0].worktreeId!=='string' || !homes[0].worktreeId)return
+  // Compaction records can push the file past 64 MiB even with very few
+  // public messages. Use the existing structured project stream limit only
+  // after matching the local Bot home, workspace and exact session.
+  return indexedChat(run,cwd,homes[0].worktreeId,chatId,signal,images,256*1024*1024,watch)
 }
 
-export async function indexedChat(run:ReadCli,cwd:string,space:string,chatId:string,signal:AbortSignal,images:Map<string,string>,maxBytes?:number) {
+export async function indexedChat(run:ReadCli,cwd:string,space:string,chatId:string,signal:AbortSignal,images:Map<string,string>,maxBytes?:number,watch?:Observers) {
   let cursor=''
   let hit:Row|undefined
   for (let i=0;i<5 && !hit;i++) {
@@ -113,18 +135,25 @@ export async function indexedChat(run:ReadCli,cwd:string,space:string,chatId:str
   }
   if (!hit) return
   const out:ChatMessage[]=[]
-  await publicEvents(hit,cwd,signal,(m,at)=>{
+  let publicBytes=0
+  await publicEvents(hit,cwd,signal,(m,at,turn)=>{
     const user=m.type==='UserMessage'
     if (!Array.isArray(m.content) || (user && (!m.client_id || m.from?.kind==='agent'))) return true
     const blocks=m.content.filter((c:Row)=>c && !c.internal && !c.hidden && !c.private && !c.presentation)
     const texts=blocks.filter((c:Row)=>c.type===(user?'text':'Text') && typeof c.text==='string')
     const text=texts.map((c:Row)=>user?userText(c.text):c.text).filter(Boolean).join('\n')
     if (!publicMessage({kind:'message',role:user?'user':'assistant',text})) return true
+    if(watch){
+      if(turn && !m.from?.orchestration && m.from?.kind!=='agent')watch.message(text,at,turn,user?'user':m.phase)
+      return true
+    }
     const message:ChatMessage={at,role:user?'user':m.phase==='final_answer'?'final':'progress',text:plain(text)}
     if (user) attachImages(message,blocks,chatId,images)
+    publicBytes+=Buffer.byteLength(JSON.stringify(message))
+    requireValue(publicBytes<=64*1024*1024,'公开消息超出读取上限。')
     out.push(message)
     return true
-  },undefined,maxBytes)
+  },undefined,maxBytes,watch?.activity)
   return out
 }
 
@@ -208,7 +237,8 @@ export async function readHistory(run:ReadCli,source:Source,chatId:string,signal
   if (recent.at(-1)?.role==='reply' && r.state==='done') recent.at(-1)!.role='final'
   const supplement=await safe(()=>indexed(run,item,chatId,signal,new Map()))
   const full=supplement.ok ? supplement.data : undefined
-  if (!supplement.ok) result.warning='历史补全失败，已保留近期消息'
+  if (!supplement.ok) result.warning=supplement.message.includes('超出读取上限')?
+    '历史超出读取上限，已保留近期消息':'历史补全失败，已保留近期消息'
   else if (full?.length || !r.limited) result.digest=fingerprint
   let records=recent
   if (full?.length) {
@@ -217,7 +247,7 @@ export async function readHistory(run:ReadCli,source:Source,chatId:string,signal
     const last=full.at(-1)!
     const overlap=recent.map((m,i)=>m.text===last.text && (m.role==='user')===(last.role==='user')?i:-1).filter(i=>i>=0)
     if (overlap.length===1) records=full.concat(recent.slice(overlap[0]+1))
-  } else result.limited=!!r.limited || r.entries.length===100
+  } else result.limited=!supplement.ok || !!r.limited || r.entries.length===100
   const page=chunk(records,before)
   result.earlier=page.earlier
   const files=attachments(source).filter(f=>!/\.(png|jpe?g)$/i.test(f.path))
@@ -246,7 +276,7 @@ export async function readHistory(run:ReadCli,source:Source,chatId:string,signal
   let bytes=0
   for (const link of item.links??[]) {
     const body=link.report?.body || link.report?.subject
-    if (link.kind!=='dispatch' || typeof body!=='string' || !body) continue
+    if (link.kind!=='dispatch' || typeof link.latest==='string' && link.latest.startsWith('ctx_') || typeof body!=='string' || !body) continue
     const report={title:plain(String(link.title||'执行报告').slice(0,200)),body:plain(body.slice(0,60000))}
     bytes+=Buffer.byteLength(JSON.stringify(report))
     if (bytes>200000 || result.reports.length===24) { result.shortened=true;break }

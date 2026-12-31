@@ -1,6 +1,6 @@
 {
   "name": "bot-activity-panel",
-  "version": "1.12.1",
+  "version": "1.15.1",
   "private": true,
   "devDependencies": {
     "@types/node": "22.20.8",

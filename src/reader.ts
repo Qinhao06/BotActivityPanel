@@ -1,3 +1,5 @@
+import {sameMessage,readPage,cause,type Hit} from './stream'
+import type {ThreadQuery,Point} from './protocol'
 import type { SessionTarget, ChatMessage, Detail, Result, Target } from './protocol'
 
 // The modal lives outside the board patch tree. Only the current source may append.
@@ -50,7 +52,7 @@ function unpack<T>(r:Result<T>) {
   throw new ReadError(r.message)
 }
 function explanation(err:unknown) {
-  return err instanceof ReadError ? err.message : '读取未完成，请重试或查看事项活动。'
+  return err instanceof ReadError ? err.message : cause(err)+'，请重试或查看事项活动。'
 }
 function readerFrame(sourceId:string,label:string) {
   const dialog=el('dialog','','reader')
@@ -90,7 +92,7 @@ function readerFrame(sourceId:string,label:string) {
   return {dialog,heading,modes,body,tools,hint,request}
 }
 
-export function readProject(target:SessionTarget,sourceId:string,title:string,workspace:string,agent:string) {
+export function readProject(target:SessionTarget|ThreadQuery,sourceId:string,title:string,workspace:string,agent:string,hit?:Hit,query='') {
   const {heading,body,hint,tools,request}=readerFrame(sourceId,'项目对话')
   heading.textContent=title
   heading.title=title
@@ -107,8 +109,10 @@ export function readProject(target:SessionTarget,sourceId:string,title:string,wo
   const reload=action('重新读取',()=>void load())
   reload.hidden=true
   tools.append(reload,latest)
+  let matched:ChatMessage|undefined
   const bubble=(m:ChatMessage)=>{
     const block=el('section','','bubble '+m.role)
+    if(m===matched){block.classList.add('pin');block.append(el('small','搜索命中','marker'))}
     const row=el('div','','row')
     row.append(el('b',m.role==='user'?'你':agent))
     if (m.role==='progress') row.append(el('small','进展'))
@@ -116,7 +120,7 @@ export function readProject(target:SessionTarget,sourceId:string,title:string,wo
     block.append(row,markdown(m.text))
     return block
   }
-  const read=(before?:number)=>orca.plugin.request('projectHistory',{...target,digest,...(before?{before}:{})},{signal}).then(unpack)
+  const read=(before?:number)=>readPage(target,signal,before,digest).then(unpack)
   function controls() { earlier.hidden=!cursor&&!from; latest.hidden=!all.length }
   async function prepend() {
     if (busy || signal.aborted || (!from && !cursor)) return
@@ -144,12 +148,12 @@ export function readProject(target:SessionTarget,sourceId:string,title:string,wo
     if (!poll) {
       digest=''
       reload.hidden=latest.hidden=true
-      body.replaceChildren(el('small','正在核实项目会话…'))
+      body.replaceChildren(el('small','正在核实会话…'))
     }
     try {
       const page=await read()
       if (signal.aborted || page.unchanged) return
-      hint.textContent=workspace+' · '+(page.limited?'仅近期公开消息':'项目对话')
+      hint.textContent=workspace+' · '+(page.limited?'仅近期公开消息':'chatId' in target?'会话原文':'项目对话')
       if (poll && all.length) {
         // Agent reads use a rolling window. Require an unambiguous suffix before appending.
         const tail=all.slice(-Math.min(4,all.length))
@@ -168,13 +172,25 @@ export function readProject(target:SessionTarget,sourceId:string,title:string,wo
       } else {
         cursor=page.earlier
         all=page.messages
-        from=Math.max(0,all.length-20)
+        if(hit) {
+          while(cursor>hit.position){
+            const prev=await read(cursor)
+            if(signal.aborted)return
+            if(prev.earlier>=cursor)throw new ReadError('记录已变化，请重新搜索。')
+            all=prev.messages.concat(all)
+            cursor=prev.earlier
+          }
+          matched=all[hit.position-cursor]
+          if(!sameMessage(matched,hit,query))throw new ReadError('命中记录已变化，请重新搜索。')
+        }
+        from=Math.max(0,matched?all.indexOf(matched)-5:all.length-20)
         stream.replaceChildren(...all.slice(from).map(bubble))
         if (!all.length) stream.append(el('small','暂无公开消息'))
         body.replaceChildren(earlier,stream)
         controls()
         const index=all.map(m=>m.role).lastIndexOf('user')
-        stream.children[Math.max(0,Math.max(index,all.length-4)-from)]?.scrollIntoView({block:'start'})
+        if (matched)stream.querySelector('.pin')?.scrollIntoView({block:'start'})
+        else stream.children[Math.max(0,Math.max(index,all.length-4)-from)]?.scrollIntoView({block:'start'})
       }
       digest=page.digest
     } catch(e) {
@@ -189,8 +205,9 @@ export function readProject(target:SessionTarget,sourceId:string,title:string,wo
   updateReader=()=>void load(true)
   void load()
 }
-export function readItem(target:Target,name:string,initial:string,known?:Detail) {
-  const frame=readerFrame('item-'+target.bot+'-'+target.number,'事项对话与活动')
+export function readItem(target:Target,name:string,initial:string,known?:Detail,hit?:Hit,query='',sourceId='',point?:Point) {
+  let selected=point?.branch?'child':initial
+  const frame=readerFrame(sourceId||'item-'+target.bot+'-'+target.number,'事项对话与活动')
   const {dialog,heading,modes,body,tools,hint}=frame
   dialog.dataset.bot=target.bot
   dialog.dataset.number=String(target.number)
@@ -208,21 +225,29 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
       d=known ?? unpack(await orca.plugin.request('detail',target,{signal}))
       if (signal.aborted) return
       if (d.number!==target.number) throw new ReadError('事项编号不一致，请重新进入。')
+      if(hit && 'item' in hit.source) {
+        const {item,ref,index}=hit.source
+        const current=d.workers[index]?.ref
+        if(item.number!==target.number || item.bot!==target.bot || !current ||
+           (item.origins?.[ref] || ref)!==(d.origins?.[current] || current))
+          throw new ReadError('执行来源已变化，请重新搜索。')
+      }
       heading.title=d.title
       heading.textContent='#'+target.number+' · '+d.title
       modes.length=0
       const add=(label:string,value:string)=>modes.add(new Option(label,value))
       if (d.chatId) add(d.homeChat?'主聊天':'所属聊天','chat')
       d.workers.forEach((w,i)=>w.ref && add('执行对话 '+(i+1)+' · '+w.title,'work-'+i))
+      if(point?.branch)add(point.name||'子任务','child')
       add('事项活动 · 全文','activity')
       modes.hidden=false
-      modes.value=initial
+      modes.value=selected
       if (!modes.value) modes.value='activity'
       modes.onchange=()=>{void load()}
       void load()
     } catch(e) { if (!signal.aborted) error(e,start) }
   }
-  async function load(offset=0) {
+  async function load(offset=0,locate=true) {
     updateReader=undefined
     body.onscroll=null
     tools.replaceChildren()
@@ -239,24 +264,34 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
 
     try {
       if (mode==='activity') {
-        const page=unpack(await orca.plugin.request('activity',{...q,offset},{signal}))
+        const event=locate&&point?.event
+        const sourceAt=!event&&locate && d.digest?.summary?d.digest.at:undefined
+        const page=unpack(await orca.plugin.request('activity',{...q,offset,...(event?{event}:{}),...(sourceAt?{sourceAt}:{})},{signal}))
+        offset=page.offset??offset
 
         if (!page.total) article.append(el('p','没有可用的事项活动。'))
-        for (const part of page.parts) {
+        for (const [index,part] of page.parts.entries()) {
           const note=el('section','','bubble event')
+          if(page.anchor===offset+index) {
+            note.classList.add('pin')
+            note.append(el('small',event?'时间线原文':'摘要原文','marker'))
+          }
           note.append(el('b',part.kind+(part.continued?'（续）':'')),el('time',date(part.at)))
           note.append(el('p',part.text || '此活动没有正文。'))
           article.append(note)
         }
         if (page.total>10) {
           const pager=el('div','','row')
-          if (offset) pager.append(action('上一页',()=>load(offset-10)))
+          if (offset) pager.append(action('上一页',()=>load(offset-10,false)))
           pager.append(el('small',(offset/10+1)+' / '+Math.ceil(page.total/10)+' 页'))
-          if (page.next) pager.append(action('下一页',()=>load(page.next)))
+          if (page.next) pager.append(action('下一页',()=>load(page.next,false)))
           article.append(pager)
         }
       } else {
-        const worker=mode==='chat'?undefined:d.workers[Number(mode.slice(5))]
+        const branch=mode==='child'?{branch:point!.branch!}:{}
+        const seek=mode===(point?.branch?'child':initial)?point:undefined
+        let worker=mode==='chat'?undefined:d.workers[Number((mode==='child'?initial:mode).slice(5))]
+        const origin=worker?.ref && (d.origins?.[worker.ref] || worker.ref)
         if (mode!=='chat' && !worker?.ref) throw new ReadError('无法核实此执行者的本机记录。')
         const earlier=action('加载更早消息',()=>void prepend())
         earlier.className='earlier'
@@ -271,7 +306,7 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
           const open=action(label,async()=>{
             open.disabled=true
             try {
-              if (worker?.ref && image) unpack(await orca.plugin.request('executionImage',{...q,ref:worker.ref,key},{signal}))
+              if (worker?.ref && image) unpack(await orca.plugin.request('executionImage',{...q,...branch,ref:worker.ref,key},{signal}))
               else unpack(await orca.plugin.request(image?'image':'pdf',{...chat,key},{signal}))
             }
             catch(e) {open.textContent=explanation(e)}
@@ -284,18 +319,20 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
           const block=el('section','','bubble '+m.role)
           if (m===pin) {
             block.classList.add('pin')
-            block.append(el('small',worker?'执行开始':'关联提问 · #'+target.number,'marker'))
+            block.append(el('small',hit&&mode===initial?'搜索命中':seek?'时间线定位':worker?'执行开始':'关联提问 · #'+target.number,'marker'))
           }
+          if (m.reopened) block.append(el('small','后续派发','marker'))
           if (m===followup) block.append(el('small','执行结束后的同会话追问','marker'))
           const row=el('div','','row')
           const user=m.role==='user'
-          const author=user?'你':worker?.agent || name
+          const author=user?'你':mode==='child'?point!.name||'子任务':worker?.agent || name
           const pic=!user && !worker && avatar?avatar.cloneNode(true) as HTMLElement:
             el('span',user?'你':Array.from(author)[0],'portrait')
           const canvas=avatar?.querySelector('canvas')
           if (canvas) pic.querySelector('canvas')?.getContext('2d')?.drawImage(canvas,0,0)
           row.append(pic,el('b',author,'cut'))
           if (m.role==='progress') row.append(el('small','进展'))
+          if (m.verifiedFinal) row.append(el('small','正式回复'))
           if (m.at) {
             const time=el('time',new Date(m.at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}))
             time.title=date(m.at)
@@ -318,14 +355,32 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
         tools.append(locate,latest)
         async function fetchPage(before?:number,poll=false) {
           if (worker) {
-            const h=unpack(await orca.plugin.request('executionHistory',{...q,ref:worker.ref!,...(before?{before}:{})},{signal}))
+            // A projected ref can change without a version bump. Rebind by
+            // unique direct origin, then prove the previous ref in the worker.
+            const previousRef=!poll && !before && hit && mode===initial && 'item' in hit.source?hit.source.ref:worker.ref!
+            const fresh=before?undefined:unpack(await orca.plugin.request('detail',target,{signal}))
+            if(signal.aborted)return
+            const candidates=fresh?fresh.workers.filter(w=>w.ref && (fresh.origins?.[w.ref] || w.ref)===origin):[worker]
+            const current=candidates[0]
+            if((fresh && fresh.number!==target.number) || candidates.length!==1 || !current?.ref)
+              throw new ReadError('未核实同一派发来源，请重新打开详情。')
+            const version=fresh?.version??q.version
+            const h=unpack(await orca.plugin.request('executionHistory',{...q,...branch,version,ref:current.ref,
+              ...(previousRef!==current.ref?{previousRef}:{}),...(before?{before}:{})},{signal,timeoutMs:25000}))
             if (signal.aborted) return
+            worker=current
+            q.version=version
+            if(previousRef!==current.ref){
+              footer.replaceChildren()
+              const option=Array.from(modes.options).find(o=>o.value===mode)
+              if(option&&mode!=='child')option.text='执行对话 '+(Number(mode.slice(5))+1)+' · '+current.title
+            }
+            scope=h.scope || (h.limited?'仅含可核实的执行记录':'')
             const messages=[...h.messages,...h.later]
             if (!poll) {
               if (!h.earlier) pin=messages[0]
               if (h.later.length) followup=h.later[0]
               if (!before && h.report) footer.append(disclosure('执行报告',h.report))
-              scope=h.limited?'仅含可核实的执行记录':''
             } else if (!followup && h.later.length) followup=h.later[0]
             return {messages,earlier:h.earlier??0}
           }
@@ -381,6 +436,13 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
         cursor=first.earlier
         // Seek the verified question even if the bridge had to split the history.
         // Existing messages stay visible while older pages arrive.
+        if(hit && mode===initial)anchorIndex=hit.position
+        const targeted=seek?.pinAt!==undefined||seek?.segment!==undefined
+        if(targeted){
+          const found=seek?.pinAt!==undefined?all.some(m=>m.at===seek.pinAt):
+            all.some(m=>(m.segment??0)===seek?.segment&&m.verifiedFinal)
+          anchorIndex=found&&(seek?.pinAt||seek?.kind==='完成')?undefined:0
+        }
         if (anchorIndex!==undefined && anchorIndex<cursor) {
           stream.append(...all.slice(-10).map(bubble))
           body.replaceChildren(article)
@@ -392,6 +454,17 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
             all=prior.messages.concat(all)
           }
           stream.replaceChildren()
+        }
+        if(targeted&&seek){
+          const matching=all.filter(m=>seek.pinAt!==undefined?m.at===seek.pinAt&&m.role===(seek.kind==='收到请求'?'user':'final'):
+            (m.segment??0)===seek.segment)
+          if(!matching.length||seek.pinAt!==undefined&&matching.length!==1)throw new ReadError('未找到唯一原文，请返回时间线重新核实。')
+          pin=seek.kind==='完成'?matching.find(m=>m.verifiedFinal):matching[0]
+          if(!pin)scope='正式回复未核实 · '+(scope||'仅显示可核实记录')
+        }
+        if(hit&&mode===initial){
+          pin=all[hit.position-cursor]
+          if(!sameMessage(pin,hit,query))throw new ReadError('命中记录已变化，请重新搜索。')
         }
         // Mount recent context first, or the matched question and its replies.
         from=Math.max(0,(pin?all.indexOf(pin):all.length)-20)
@@ -409,7 +482,7 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
           if (busy || signal.aborted || document.hidden) return
           busy=true
           try {
-            if (version) d.version=q.version=chat.version=version
+            if (version && !worker) q.version=chat.version=version
             const next=await fetchPage(undefined,true)
             if (signal.aborted) return
             hint.textContent=scope
@@ -430,7 +503,7 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
             latest.textContent='新消息 ↓'
             latest.classList.add('fresh')
           } catch(e) {
-            if (!signal.aborted) hint.textContent='更新失败 · 当前内容已过期'
+            if (!signal.aborted) hint.textContent=worker?'未核实更新 · 保留上次记录':'更新失败 · 当前内容已过期'
           } finally { busy=false }
         }
         return
@@ -438,11 +511,12 @@ export function readItem(target:Target,name:string,initial:string,known?:Detail)
       if (signal.aborted) return
       body.replaceChildren(article)
       body.scrollTop=0
+      article.querySelector('.event.pin')?.scrollIntoView({block:'start'})
     } catch(e) {
       if (signal.aborted) return
       error(e,()=>{
         known=undefined
-        initial=mode
+        selected=mode
         void start()
       })
       const w=mode.startsWith('work-') && d.workers[Number(mode.slice(5))]

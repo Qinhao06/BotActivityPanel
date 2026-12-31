@@ -1,3 +1,5 @@
+import { publicMessage } from './history'
+import { short } from './digest'
 import { createHash } from 'node:crypto'
 import { requireValue, safe, type ReadCli, type Row } from './cli'
 import type { Bot, Inventory, Project, Workspace, Home, DispatchInfo } from './protocol'
@@ -9,7 +11,7 @@ const known = ['working', 'blocked', 'waiting', 'done', 'idle', 'stopped', 'comp
 
 const validRef=(ref:string)=>typeof ref==='string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(ref)
 const unresolved='无法核对本机派发归属，请刷新后重试。'
-export async function dispatchSpace(run:ReadCli,ref:string,origin=ref):Promise<DispatchInfo> {
+export async function dispatchSpace(run:ReadCli,ref:string,origin=ref,excluded:string[]=[],observe?:(d:Row)=>void):Promise<DispatchInfo> {
   requireValue(validRef(ref) && validRef(origin),unresolved)
   const read=async (key:string)=>{
     const r=await run('orchestration','worker-show','--dispatch',key,'--full')
@@ -23,26 +25,31 @@ export async function dispatchSpace(run:ReadCli,ref:string,origin=ref):Promise<D
         (!r.worker?.worktreeId || r.worker.worktreeId===p.workspace.id),unresolved)
       const sid=/^structured:([a-z0-9_-]{1,128})$/i.exec(str(d.processIncarnation))?.[1]
       requireValue(!sid || !d.assigneePaneKey || str(d.assigneePaneKey).startsWith('structured-agent-session-'+sid+':'),unresolved)
+      observe?.(d)
       return {space:p.workspace.id,session:sid||'',parent:str(d.followUpOf),live:p.liveness?.verdict==='live' &&
-        !d.completedAt && !d.capabilityRevokedAt,activity:p.stage?.activity,note:str(d.progressNote),updated:d.progressUpdatedAt}
+        !d.completedAt && !d.capabilityRevokedAt,activity:p.stage?.activity,started:str(d.dispatchedAt),note:str(d.progressNote),updated:d.progressUpdatedAt}
     }
     requireValue(r.dispatchId===key && str(r.workspace) && (!r.host || r.host==='local'),unresolved)
     return {space:r.workspace,session:session(r),parent:str(r.followUpOf),live:r.liveness==='live',
-      activity:r.activity,note:str(r.progress),updated:r.progressUpdatedAt}
+      activity:r.activity,started:'',note:str(r.progress),updated:r.progressUpdatedAt}
   }
   const current=await read(ref)
   let ancestor=current.parent
   const seen=new Set([ref])
-  while(origin!==ref && ancestor!==origin) {
-    requireValue(validRef(ancestor) && !seen.has(ancestor) && seen.size<8,unresolved)
+  while(origin!==ref) {
+    requireValue(current.session && validRef(ancestor) && !seen.has(ancestor) && seen.size<32 && !excluded.includes(ancestor),unresolved)
     seen.add(ancestor)
-    ancestor=(await read(ancestor)).parent
+    const parent=await read(ancestor)
+    requireValue(parent.session===current.session && parent.space===current.space,unresolved)
+    if(ancestor===origin) break
+    ancestor=parent.parent
   }
   const state=current.live && current.activity==='working'?'working':
     current.live && ['waiting','blocked'].includes(current.activity)?'waiting':'unknown'
   const at=Date.parse(str(current.updated))
-  return {space:current.space,...(current.session?{session:current.session}:{}),state,
-    progress:/worker_done|ctx_|orca_session_id|orca orchestration|task_[a-f0-9]/i.test(current.note)?'':current.note.slice(0,240),
+  const start=Date.parse(current.started.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/,'$1T$2Z'))
+  return {...(state==='working' && start>0 && start<=Date.now()?{start}:{}),space:current.space,...(current.session?{session:current.session}:{}),state,
+    progress:/worker_done|ctx_|orca_session_id|orca orchestration|task_[a-f0-9]/i.test(current.note)?'':short(current.note,''),
     at:Number.isFinite(at)?at:0}
 }
 
@@ -112,7 +119,11 @@ export async function inventory(run: ReadCli, registerHome?: (name:string, path:
     if (pane) panes.set(pane, key)
     // agent list carries the host's latest session state. ps contributes the task title.
     // Retain only metadata. CLI summaries may also carry conversation excerpts.
-    activity.set(key, { space, kind:kind(a) || prior?.kind, listed:fromList, id:session(a)||prior?.id, workspace:str(a.workspace),
+    const start=Number.isSafeInteger(a.stateStartedAt)?a.stateStartedAt:prior?.start
+    const request=a.botLatestRequest
+    const topic=request?.from==='person' && publicMessage({kind:'message',role:'user',text:request.text})?
+      short(request.text,'',100):prior?.topic
+    activity.set(key, { start,topic,conflict:conflicts.has(key),space, kind:kind(a) || prior?.kind, listed:fromList, id:session(a)||prior?.id, workspace:str(a.workspace),
       agentType:str(a.agentType) || str(a.agent) || prior?.agentType,
       taskTitle:homes.has(space) ? '' : prior?.taskTitle || str(a.taskTitle) || str(a.title) || str(a.conversationName) || str(a.displayName),
       state})
@@ -198,11 +209,15 @@ export async function inventory(run: ReadCli, registerHome?: (name:string, path:
   }))
   for (const a of activity.values()) {
     const state = str(a.state)
+    const start=state==='working' && !a.conflict && a.start>0 && a.start<=Date.now()?a.start:undefined
     const home = homes.get(a.space)
     if (home) {
       if (a.kind === 'chat' && a.id) {
         home.states.push(state)
-        if (state==='working') (home.working ??= []).push(a.id)
+        if (state==='working') {
+          (home.working ??= []).push(a.id)
+          if (start || a.topic && !a.conflict) (home.live??=[]).push({id:a.id,start,topic:a.conflict?'':a.topic})
+        }
       }
       continue
     }
@@ -218,7 +233,7 @@ export async function inventory(run: ReadCli, registerHome?: (name:string, path:
     if (!known.includes(state)) w.uncertain = true
     const sid=/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(a.id)?a.id:undefined
     if (sid || ['working','waiting','blocked'].includes(state)) w.tasks.push({
-      session:sid,kind:['chat','terminal'].includes(a.kind)?a.kind:undefined,
+      ...(start?{start}:{}),session:sid,kind:['chat','terminal'].includes(a.kind)?a.kind:undefined,
       state, agent:(str(a.agentType) || 'Agent').slice(0,60),
       title:(str(a.taskTitle) || '未命名会话').slice(0,240)
     })

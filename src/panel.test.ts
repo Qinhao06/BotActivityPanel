@@ -69,7 +69,8 @@ test('all bots, duplicate pages, cross-page search, same number and back context
 test('grouped choices share one predicate for scoped counts and visible results',async()=>{
   const b=await create()
   assert.equal(b.filterCounts.done,0)
-  assert.equal(choices(b,'scope').length,9)
+  assert.equal(choices(b,'scope').length,11)
+  assert.equal(choices(b,'scope').find(c=>c.selected)?.key,'dynamic')
   assert.ok(!/id="stage-|<select/.test(view(b)))
   b.select('all')
   for (const key of ['planned','in_progress','waiting','needs_you','done']) {
@@ -498,6 +499,48 @@ test('cross-status number lookup is temporary, local and preserves canceled acce
   assert.equal(b.filter,'open')
 })
 
+test('project strip keeps complete labels and stable keyboard order through status changes and scope switches',async()=>{
+  const names=['plantCalendar','Garden','SpringFieldGuide','测试 & <名称>','A'.repeat(160)]
+  let active=-1
+  const b=await create({
+    inventory:async()=>ok({homes:[],projects:names.map((name,n)=>({name,id:'p'+n,spaces:[{
+      id:'w'+n,name,branch:'',bot:'',uncertain:false,
+      tasks:n===active?[{state:'working',title:'工作',agent:'codex'}]:[]
+    }]})),warnings:[],incomplete:false})
+  })
+  const strip=()=>view(b).split('class="strips"')[1].split('</div>')[0]
+  const order=()=>Array.from(strip().matchAll(/id="strip-(p\d+)"/g),m=>m[1])
+  const ids=names.map((_,n)=>'p'+n)
+  assert.deepEqual(order(),ids)
+  assert.ok(!strip().includes('<wbr>')&&strip().includes('测试 &amp; &lt;名称&gt;'))
+  for(const name of names.filter(n=>!n.includes('&'))){
+    assert.ok(strip().includes('>'+name+'</span>')&&strip().includes('title="'+name+' · 空闲"'))
+  }
+  b.selectBot('a')
+  b.select('done')
+  assert.deepEqual(order(),ids)
+  b.setMetric('project:p2')
+  active=2
+  await b.refresh(true)
+  assert.deepEqual(order(),ids)
+  assert.match(strip(),/id="strip-p2" class="strip on"[^>]*aria-pressed="true"[^>]*aria-label="SpringFieldGuide · 执行中"/)
+  active=1
+  await b.refresh(true)
+  assert.deepEqual(order(),ids)
+  assert.match(strip(),/id="strip-p2"[^>]*aria-pressed="true"[^>]*title="SpringFieldGuide · 空闲"/)
+  assert.match(strip(),/id="strip-p1"[^>]*aria-pressed="false"[^>]*title="Garden · 执行中"/)
+  b.setMetric('project:p2')
+  assert.equal(b.bot,'a')
+  assert.equal(b.filter,'done')
+  names.push('新增')
+  await b.refresh(true)
+  assert.deepEqual(order(),[...ids,'p5'])
+  names.pop()
+  await b.refresh(true)
+  assert.deepEqual(order(),ids)
+  assert.ok(view(b).includes('id="pick-projects"'))
+})
+
 test('overview segments select exact projects, preserve prior search, never count completed sessions',async()=>{
   const b=await create({
     inventory:async()=>ok({homes:directory.bots.map(x=>({bot:x.name,states:['done']})),
@@ -541,7 +584,7 @@ test('read-only detail leads with current comment, full criteria, native chat la
 
 test('dispatch transient retry, same session dedup, local errors and automatic recovery',async()=>{
   let mode='transient',calls=0
-  const rows=[{...entry,refs:['ctx_focus']},{...entry,number:2,refs:['ctx_focus']}]
+  const rows=[{...entry,refs:['ctx_focus']}]
   const b=await create({
     inventory:async()=>ok({homes:[{bot:'测试 A',states:['idle']}],warnings:[],incomplete:false,
       projects:[{id:'p',name:'Project X',spaces:[{id:'w',name:'main',bot:'',branch:'',uncertain:false,
@@ -564,7 +607,7 @@ test('dispatch transient retry, same session dedup, local errors and automatic r
   assert.equal(b.dispatches.get('ctx_focus')?.state,'unknown')
   assert.equal(b.state(b.bots[0]),'执行待核实')
   assert.match(view(b),/部分派发待核实/)
-  assert.match(view(b),/#1、#2 派发 · 读取超时/)
+  assert.match(view(b),/#1 派发 · 读取超时/)
   assert.ok(!/private log|独立项目|current title/.test(view(b)))
   mode='not_permitted'
   await b.refresh()
@@ -575,6 +618,11 @@ test('dispatch transient retry, same session dedup, local errors and automatic r
   assert.equal(calls,6)
   assert.equal(b.linkIssues.length,0)
   assert.equal(b.state(b.bots[0]),'已派发执行中')
+  rows.push({...entry,number:2,refs:['ctx_focus']})
+  await b.refresh()
+  assert.match(view(b),/#1、#2 派发 · 多个事项直接声明/)
+  assert.equal(b.dispatches.size,0)
+  assert.equal(calls,6)
 })
 test('quiet poll checks one fingerprint, invalidation or failed probe falls back to full read',async()=>{
   let checks=0, directories=0, lists=0, current='a'
@@ -677,4 +725,55 @@ test('search and clearing restore prior pagination within selected Bot',async()=
   await b.automatic('event')
   b.search('')
   assert.deepEqual([b.pageIndex,b.filter,b.visible.length,b.bot],[1,'done',53,'a'])
+})
+
+test('alerts stay with the declaring owner across pages and event updates, busy home is separate from work',async()=>{
+  let failing=true,reverse=false
+  const done={...entry,active:0,workerCount:0,status:'done',refs:[],direct:[]}
+  const archive=Array.from({length:7},(_,n)=>({...done,number:n+1,status:n===6?'canceled':'done'}))
+  const current={...entry,number:301,refs:['ctx_active'],direct:['ctx_active']}
+  const old={...done,number:302,refs:['ctx_active'],direct:['ctx_early'],active:1,status:'in_progress',origins:{ctx_active:'ctx_early'}}
+  const b=await create({
+    directory:async()=>ok({...directory,bots:directory.bots.map(bot=>({...bot,hasHome:true,chatCount:1}))}),
+    inventory:async()=>ok({homes:[{bot:'测试 A',states:['idle']},{bot:'测试 B',states:['working'],working:['chat73']}],
+      projects:[{id:'p',name:'unrelated',spaces:[]}],warnings:[],incomplete:false}),
+    list:async({bot,cursor})=>ok(bot==='b'?{items:archive,next:'',counts:{}}:{
+      items:[(!!cursor===reverse)?current:old],next:cursor?'':'more',counts:{}}),
+    dispatch:async q=>{assert.equal(q.origin,undefined);if(failing) throw Object.assign(Error(),{code:'not_permitted'})
+      return ok({space:'w',session:'current',state:'working',progress:'',at:1})}
+  })
+  assert.match(view(b),/#301 派发 · 无读取权限/)
+  assert.ok(!view(b).includes('#302 派发'))
+  b.synced=1
+  b.selectBot('b')
+  reverse=true
+  await b.automatic('event')
+  assert.ok(b.synced>1)
+  assert.equal(b.visible.length,0)
+  assert.equal(b.filterCounts.closed,7)
+  assert.equal(b.filterCounts.done,6)
+  assert.equal(b.filterCounts.canceled,1)
+  assert.match(view(b),/会话进行中，暂无待办事项/)
+  assert.match(view(b),/id="active-home"/)
+  assert.ok(!/部分派发|#301|已过期|读取失败/.test(view(b)))
+  b.setMetric('project:p')
+  assert.ok(!/部分派发|#301|已过期|读取失败/.test(view(b)))
+  b.selectBot('a')
+  assert.match(view(b),/#301 派发 · 无读取权限/)
+  assert.match(view(b),/id="item-a-301"/)
+  assert.equal(b.rows.filter(i=>i.refs?.includes('ctx_active')).length,1)
+  failing=false
+  await b.automatic('event')
+  assert.equal(b.linkIssues.length,0)
+  assert.equal(b.work(b.rows.find(i=>i.number===301)!).length,1)
+  assert.equal(b.work(b.rows.find(i=>i.number===302)!).length,0)
+})
+test('one failed item list does not mark unrelated projects and bots stale',async()=>{
+  const b=await create({list:async({bot})=>bot==='a'?{ok:false,message:'局部失败'}:ok({items:[],next:'',counts:{}}),
+    inventory:async()=>ok({projects:[{id:'p',name:'Project',spaces:[]}],homes:[],warnings:[],incomplete:false})})
+  assert.ok(view(b).includes('局部失败'))
+  b.selectBot('b')
+  assert.ok(!/局部失败|读取失败|部分数据已过期/.test(view(b)))
+  b.setMetric('project:p')
+  assert.ok(!/局部失败|读取失败|部分数据已过期/.test(view(b)))
 })

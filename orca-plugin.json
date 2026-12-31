@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-activity",
   "name": "Bot 执行看板",
-  "version": "1.12.1",
+  "version": "1.15.1",
   "description": "汇总本机 Bot 头像、会话数、项目执行者与跨 Bot 事项，查看详情并前往所属会话。",
   "engines": {
     "orca": ">=1.4.319"

@@ -1,3 +1,5 @@
+import { explorer } from './explore'
+import { recent,digestOf } from './stream'
 import { Board } from './board'
 import { view, type Picker } from './view'
 import { createPicker } from './picker'
@@ -24,17 +26,33 @@ const board = new Board({
   change: q => orca.plugin.request('change', q)
 }, render)
 
+const explore=explorer(board,render)
+let composing=false
+let shelfOrigin:{y:number;id:string}|undefined
+const trail:{id:string;y:number;owner:string;number:number;spot:Board['spotlight']}[]=[]
+async function backSource(){
+  const prior=trail.pop()
+  board.collapse()
+  if(prior?.number)await board.expand(prior.number,prior.owner,prior.spot)
+  else render()
+  if(prior){
+    const trace=document.getElementById(prior.id)?.closest('details')
+    if(trace)trace.open=true
+    window.scrollTo(0,prior.y);focus(prior.id)
+  }
+}
 function focus(id: string) {
   document.getElementById(id)?.focus({preventScroll:true})
 }
-let origin:{y:number;id:string;filter:string;keyword:string;pageIndex:number;beforeSearch:Board['beforeSearch']}|undefined
+let origin:{y:number;id:string;explicit:boolean;filter:string;keyword:string;pageIndex:number;beforeSearch:Board['beforeSearch']}|undefined
 let detailAnchor:{id:string;top:number}|undefined
 function rememberOverview() {
   if (board.bot || board.metric) return
   const {filter,keyword,pageIndex,beforeSearch}=board
-  origin={y:scrollY,id:document.activeElement?.id||'',filter,keyword,pageIndex,beforeSearch}
+  origin={explicit:board.explicit,y:scrollY,id:document.activeElement?.id||'',filter,keyword,pageIndex,beforeSearch}
 }
 function fold() {
+  if(board.spotlight)return void backSource()
   const id='item-'+board.owner+'-'+board.expanded
   board.collapse()
   render()
@@ -46,7 +64,9 @@ function fold() {
 }
 const picker=createPicker(board,(kind,key)=>{
   if (kind==='scope') {
-    board.select(key)
+    if(key==='dynamic')board.reset()
+    else if(key==='files'){shelfOrigin={id:'pick-scope',y:scrollY};board.collapse();board.search('');board.explore.library='全部'}
+    else board.select(key)
     render()
     window.scrollTo(0,0)
     return
@@ -114,16 +134,20 @@ function showAvatars() {
 // value during composition. Keep the old canvas painted until the new one decodes.
 const markup = new WeakMap<Element,string>()
 // Keep horizontal navigation independent of the list and reader scroll anchors.
-function revealSelection() {
+function revealSelection(keepProjectScroll=false) {
   for (const rail of Array.from(main.querySelectorAll<HTMLElement>('.rings,.strips'))) {
+    if(keepProjectScroll && rail.classList.contains('strips'))continue
     const selected=rail.querySelector<HTMLElement>('[aria-pressed=true]')
-    if (!selected || rail.scrollWidth<=rail.clientWidth) continue
+    if (!selected) continue
     const box=rail.getBoundingClientRect(), item=selected.getBoundingClientRect()
+    if(item.top<box.top+3)rail.scrollTop+=item.top-box.top-3
+    else if(item.bottom>box.bottom-3)rail.scrollTop+=item.bottom-box.bottom+3
+    if(rail.scrollWidth<=rail.clientWidth)continue
     if (item.left<box.left+2) rail.scrollLeft+=item.left-box.left-2
     else if (item.right>box.right-2) rail.scrollLeft+=item.right-box.right+2
   }
 }
-window.addEventListener('resize',revealSelection)
+window.addEventListener('resize',()=>revealSelection())
 function patch(html:string) {
   const template = document.createElement('template')
   template.innerHTML = html
@@ -137,7 +161,7 @@ function patch(html:string) {
     if (current && (markup.get(current)===source || next.matches('.tools'))) {
       if (next.matches('.tools')) {
         const search = current.querySelector('input')!
-        if (search.value!==board.keyword) search.value = board.keyword
+        if (!composing && search.value!==board.keyword) search.value = board.keyword
         const input=next.querySelector('input')!
         search.placeholder=input.placeholder
         search.setAttribute('aria-label',input.getAttribute('aria-label')!)
@@ -170,10 +194,14 @@ function patch(html:string) {
       })
       if (next.tagName==='DETAILS') next.toggleAttribute('open',current.hasAttribute('open'))
       if (next.id==='overview') {
-        const positions=Array.from(current.querySelectorAll('.rings,.strips'),el=>el.scrollLeft)
+        // A status-only refresh must not yank a manually scrolled rail back
+        // to a selected project that the user has already scrolled past.
+        const selected='.strip[aria-pressed=true]'
+        const sameProject=current.querySelector(selected)?.id===next.querySelector(selected)?.id
+        const positions=Array.from(current.querySelectorAll('.rings,.strips'),el=>[el.scrollLeft,el.scrollTop])
         current.replaceWith(next)
-        next.querySelectorAll('.rings,.strips').forEach((el,i)=>{el.scrollLeft=positions[i]??0})
-        revealSelection()
+        next.querySelectorAll('.rings,.strips').forEach((el,i)=>{el.scrollLeft=positions[i]?.[0]??0;el.scrollTop=positions[i]?.[1]??0})
+        revealSelection(sameProject)
       } else current.replaceWith(next)
     } else {
       const before = old.find(el=>el.isConnected && !keep.has(el))
@@ -184,15 +212,123 @@ function patch(html:string) {
   }
   for (const el of old) if (!keep.has(el)) el.remove()
 }
+// A single visible batch at a time. The bridge only reads item metadata and
+// events, never a list of chats. Cache entries are scoped to an exact revision.
+let pending:AbortController|undefined
+let timer:number|undefined
+const failed=new Map<string,number>()
+function schedule(){
+  if(pending || board.paused || timer!==undefined || document.hidden) return
+  timer=window.setTimeout(()=>{timer=undefined;void enrich()},80)
+}
+async function enrich(){
+  if(board.paused || document.hidden || pending || document.querySelector('.reader[open]')) return
+  if(board.explore.library || board.explore.busy)return
+  const items=board.visible.slice(board.pageIndex*board.size,(board.pageIndex+1)*board.size)
+  const latest=board.dynamic?recent(board).slice(0,8):[]
+  items.push(...latest)
+  const batch=items.filter(i=>{
+    if(board.expanded===i.number && board.owner===i.bot || !i.revision || board.digests.has(board.digestKey(i)) || (failed.get(board.digestKey(i))||0)>Date.now()) return false
+    const r=document.getElementById('item-'+i.bot+'-'+i.number)?.getBoundingClientRect()
+    return latest.includes(i) || r && r.bottom>=-60 && r.top<=window.innerHeight+90
+  }).slice(0,4)
+  if(!batch.length) return
+  const ctrl=pending=new AbortController()
+  try {
+    const r=await orca.plugin.request('summaries',{items:batch.map(i=>({bot:i.bot,number:i.number,revision:i.revision!}))},{signal:ctrl.signal,timeoutMs:15000})
+    if(ctrl.signal.aborted) return
+    for(const [index,i] of batch.entries()) {
+      const key=board.digestKey(i)
+      const digest=r.ok && r.data[index]
+      if(digest && board.bots.some(b=>b.rows.some(j=>board.digestKey(j)===key))) {
+        board.digests.set(key,digest)
+        failed.delete(key)
+      } else failed.set(key,Date.now()+25000)
+    }
+    while(board.digests.size>100) board.digests.delete(board.digests.keys().next().value!)
+    while(failed.size>100) failed.delete(failed.keys().next().value!)
+    if(!document.querySelector('.reader[open]')) render()
+  } catch {
+    if(!ctrl.signal.aborted) for(const i of batch) failed.set(board.digestKey(i),Date.now()+25000)
+  } finally {pending=undefined;schedule()}
+}
+window.addEventListener('scroll',schedule,{passive:true})
+window.addEventListener('resize',schedule)
+document.addEventListener('close',()=>{if(!board.paused) render()},true)
+// One low-priority visible request at a time. An explicit open preempts hints.
+let lineJob:{key:string;ctrl:AbortController;full:boolean}|undefined
+let lineTimer=0
+function lineSync(){
+  const d=board.detail,full=!!d
+  const key=d&&board.digestKey({...d,bot:board.owner})
+  const modal=!!document.querySelector('.reader[open]')
+  if(lineJob&&(lineJob.full!==full || full&&lineJob.key!==key || modal || board.paused || board.explore.busy&&!full)){
+    lineJob.ctrl.abort()
+    lineJob=undefined
+  }
+  if(board.paused||document.hidden||modal||lineJob||!board.loaded||!full&&(board.expanded||board.explore.busy||board.explore.library))return
+  clearTimeout(lineTimer)
+  lineTimer=window.setTimeout(async()=>{
+    if(document.hidden||board.paused||lineJob||document.querySelector('.reader[open]'))return
+    const rows=d?[{...d,bot:board.owner}]:board.rows.filter(i=>{
+      const r=document.getElementById('item-'+i.bot+'-'+i.number)?.getBoundingClientRect()
+      return r&&r.bottom>0&&r.top<innerHeight&&!!(i.workerCount||i.chatId)&&!!digestOf(board,i)
+    }).sort((a,b)=>b.active-a.active)
+    const row=rows.find(i=>{
+      const prior=board.lines.get(board.digestKey(i))
+      return !prior||!prior.at||full&&!prior.full||(!['done','canceled'].includes(i.status)&&prior.at<board.synced&&Date.now()-prior.at>2000)
+    })
+    if(!row)return
+    const k=board.digestKey(row),ctrl=new AbortController()
+    lineJob={key:k,ctrl,full}
+    let data:import('./protocol').Lines|undefined
+    try{
+      const result=await orca.plugin.request('lines',{number:row.number,bot:row.bot,version:row.version,summary:!full},{signal:ctrl.signal,timeoutMs:40000})
+      if(result.ok)data=result.data
+    }catch{/* Keep the verified item activity available. */}
+    if(ctrl.signal.aborted)return
+    lineJob=undefined
+    if(!board.rows.some(r=>board.digestKey(r)===k))return
+    const previous=board.lines.get(k)
+    if(!data&&previous?.full)data={...previous.data,partial:true,sessions:[]}
+    board.lines.set(k,{data:data||{points:[],workers:0,children:0,rounds:0,active:0,finished:0,partial:true,native:0},full,at:Date.now()})
+    if(board.lines.size>80)board.lines.delete(board.lines.keys().next().value!)
+    if(!document.querySelector('.reader[open]'))render()
+  },full?20:350)
+}
+window.addEventListener('scroll',lineSync,{passive:true})
+let historyScope=''
 function render() {
+  if(board.detail?.digest && board.detail.revision) board.digests.set(board.digestKey({...board.detail,bot:board.owner}),board.detail.digest)
+  explore.sync()
+  lineSync()
+  schedule()
   rememberProjects()
   const active = document.activeElement
+  const focusedItem=active?.closest('article')?.dataset.item
+  const focusedSummary=active?.matches('summary')?active.textContent:undefined
   const focusedProject = active?.matches('.project > summary') ? active.parentElement?.dataset.project : undefined
+  const visiblePoint=Array.from(main.querySelectorAll<HTMLElement>('.line-body[id]')).find(el=>{
+    const box=el.getBoundingClientRect()
+    return box.top>=0&&box.top<innerHeight
+  })
+  const pointY=visiblePoint?.getBoundingClientRect().top
   const y = window.scrollY
   const anchor = y>40 && Array.from(main.querySelectorAll<HTMLElement>('article,.tools,.flow,[data-project],.identity'))
     .find(el=>el.getBoundingClientRect().bottom>74)
   const top = anchor && anchor.getBoundingClientRect().top
+  // Replacing the project group after a trace batch must not collapse
+  // an already opened history or move keyboard focus to the document.
+  const scope=board.projectMode && !board.spotlight?JSON.stringify([board.metric,board.filter,board.keyword]):''
+  const history=scope && scope===historyScope?main.querySelector<HTMLDetailsElement>('.group > .trace'):null
+  const historyFocus=history && active===history.querySelector('summary')
+  historyScope=scope
   patch(view(board))
+  if(history && !history.isConnected){
+    const fresh=main.querySelector<HTMLDetailsElement>('.group > .trace')
+    if(fresh) fresh.open=history.open
+    if(historyFocus)fresh?.querySelector('summary')?.focus({preventScroll:true})
+  }
   picker.sync()
   showAvatars()
   main.querySelectorAll<HTMLDetailsElement>('[data-project]').forEach(el=>{
@@ -207,12 +343,19 @@ function render() {
   } else {
     main.querySelectorAll<HTMLInputElement>('[data-lock]').forEach(el=>{ el.disabled=false; delete el.dataset.lock })
     if (active?.id && !active.isConnected) focus(active.id)
+    else if(focusedItem && focusedSummary && !active?.isConnected){
+      Array.from(main.querySelectorAll('article summary')).find(x=>x.closest('article')?.dataset.item===focusedItem &&
+        x.textContent===focusedSummary)?.closest('summary')?.focus({preventScroll:true})
+    }
     else if (active instanceof HTMLElement && !active.isConnected && active.dataset.bot) {
       Array.from(main.querySelectorAll<HTMLElement>('[data-bot]')).find(el=>
         el.dataset.bot===active.dataset.bot && el.className===active.className)?.focus({preventScroll:true})
     }
   }
-  if (anchor && typeof top==='number') {
+  const livePoint=visiblePoint&&document.getElementById(visiblePoint.id)
+  if(livePoint&&pointY!==undefined){
+    window.scrollTo(0,window.scrollY+livePoint.getBoundingClientRect().top-pointY)
+  }else if (anchor && typeof top==='number') {
     const current = anchor.isConnected ? anchor : Array.from(main.querySelectorAll<HTMLElement>('article,[data-project],.identity'))
       .find(el=>el.dataset.item && el.dataset.item===anchor.dataset.item ||
         el.dataset.project && el.dataset.project===anchor.dataset.project ||
@@ -234,13 +377,23 @@ main.addEventListener('keydown',event=>{
   if (event.key!=='Escape' || event.isComposing || board.busy || event.target instanceof HTMLInputElement) return
   if (board.expanded) fold()
   else if (board.keyword) {board.search('');render()}
-  else if (board.filter!=='open') { board.reset();render() }
+  else if(board.explore.library)document.getElementById('leave-library')?.click()
+  else if (board.filter!=='open'||board.explicit) { board.reset();render() }
   else if (board.metric||board.bot) home(true)
 })
 main.addEventListener('input', event => {
   const el = event.target
-  if (el instanceof HTMLInputElement && !board.busy) {
+  if (el instanceof HTMLInputElement && !board.busy && !(event as InputEvent).isComposing) {
     board.search(el.value)
+    render()
+    window.scrollTo(0,0)
+  }
+})
+main.addEventListener('compositionstart',()=>{composing=true})
+main.addEventListener('compositionend',event=>{
+  composing=false
+  if(event.target instanceof HTMLInputElement&&!board.busy){
+    board.search(event.target.value)
     render()
     window.scrollTo(0,0)
   }
@@ -252,6 +405,7 @@ function home(back=false) {
   if (prior) {
     board.keyword=prior.keyword
     board.beforeSearch=prior.beforeSearch
+    board.explicit=prior.explicit
     board.filter=prior.filter
     board.pageIndex=Math.min(prior.pageIndex,Math.max(0,Math.ceil(board.visible.length/board.size)-1))
   }
@@ -281,7 +435,7 @@ function scrollToSection(selector: string) {
 }
 main.addEventListener('keydown',event=>{
   if (event.target instanceof HTMLInputElement && !event.isComposing && !board.busy) {
-    if (event.key==='Enter') {event.preventDefault(); main.querySelector<HTMLButtonElement>('.summary')?.click()}
+    if (event.key==='Enter') {event.preventDefault(); main.querySelector<HTMLButtonElement>('.hit,.summary')?.click()}
     if (event.key==='Escape') {event.preventDefault(); if (board.keyword) board.search(''); else board.reset();render();focus('search')}
   }
 })
@@ -295,8 +449,55 @@ main.addEventListener('click', async event => {
   const button = event.target instanceof Element && event.target.closest('button')
   if (!button || board.busy) return
   const {id, dataset} = button
+  if(id==='refresh' && !event.altKey && !event.shiftKey) {
+    failed.clear()
+    board.explore.retry++
+    board.explore.traces.clear()
+    board.digests.clear()
+    for(const r of board.lines.values())r.at=0
+    lineJob?.ctrl.abort();lineJob=undefined
+    pending?.abort()
+  }
   if (id==='refresh' && (event.altKey || event.shiftKey)) {
     info.show()
+    return
+  }
+  const x=board.explore
+  if(id==='return-source')return backSource()
+  if(dataset.jump && dataset.who) {
+    const row=board.bots.find(o=>o.id===dataset.who)?.rows.find(i=>i.number===Number(dataset.jump))
+    if(!row)return
+    if(!board.spotlight)trail.length=0
+    trail.push({id,y:scrollY,owner:board.owner,number:board.expanded,spot:board.spotlight})
+    await board.expand(row.number,row.bot,row)
+    if(board.spotlight===row){window.scrollTo(0,0);focus('return-source')}
+    return
+  }
+  if(id==='decide'){board.home();board.select('needs_you');render();window.scrollTo(0,0);return}
+  if(id==='library'||dataset.type) {
+    if(id==='library'){shelfOrigin={id,y:scrollY};board.collapse()}
+    x.library=dataset.type||'全部'
+    render()
+    focus(id==='library'?'type-0':id)
+    window.scrollTo(0,0)
+    return
+  }
+  if(id==='leave-library'){
+    x.library='';render();window.scrollTo(0,shelfOrigin?.y||0);focus(shelfOrigin?.id||'pick-scope');return
+  }
+  if(id==='more-hits'){x.more+=24;render();focus('hit-'+(x.more-24));return}
+  if(id==='include'){board.select('all');render();return}
+  if(dataset.rescan){x.retry++;render();return}
+  if(dataset.thread && dataset.who){
+    readProject({bot:dataset.who,chatId:dataset.thread},id,board.name(dataset.who),'Bot',board.name(dataset.who))
+    return
+  }
+  if(dataset.hit){
+    const hit=x.hits[Number(dataset.hit)]
+    if(!hit)return
+    const s=hit.source
+    if('item'in s) readItem({bot:s.item.bot,number:s.item.number},board.name(s.item.bot),'work-'+s.index,undefined,hit,board.keyword,id)
+    else readProject('thread'in s?s.thread:s.session,id,hit.label,'搜索结果','thread'in s?board.name(s.thread.bot):'执行者',hit,board.keyword)
     return
   }
   if (dataset.picker) return picker.open(dataset.picker as Picker)
@@ -311,7 +512,22 @@ main.addEventListener('click', async event => {
     focus(id)
     return
   }
-  if (dataset.space || dataset.file) {
+  if(dataset.more) {
+    const head=button.closest('article')?.querySelector<HTMLButtonElement>('.summary')
+    if(!head) return
+    const {number,owner}=head.dataset
+    detailAnchor={id:head.id,top:head.getBoundingClientRect().top}
+    await board.expand(Number(number),owner)
+    if(board.expanded!==Number(number)||board.owner!==owner)return
+    const article=document.getElementById(head.id)?.closest('article')
+    const files=article?.querySelector<HTMLDetailsElement>('.files')
+    if(files) files.open=true
+    const target=files?.querySelector('summary') || article?.querySelector<HTMLElement>('.asset') || document.getElementById(head.id)
+    target?.focus({preventScroll:true})
+    target?.scrollIntoView({block:'nearest'})
+    return
+  }
+  if (dataset.active || dataset.space || dataset.file || dataset.url) {
     const report=(msg:string)=>{
       if (!button.isConnected) return
       const notice=document.createElement('small')
@@ -322,10 +538,27 @@ main.addEventListener('click', async event => {
     }
     try {
       button.disabled=true
-      if (dataset.file) {
-        const d=board.detail
-        if (!d) return
-        const r=await orca.plugin.request('itemFile',{bot:board.owner,number:d.number,version:d.version,key:dataset.file})
+      if(dataset.active){
+        const bot=board.bots.find(x=>x.id===(dataset.who||board.bot))
+        if(!bot || board.activeHome(bot)!==dataset.active) return report('会话已变化，请刷新。')
+        const r=await orca.plugin.request('focusHome',{bot:bot.id,chatId:dataset.active})
+        if(!r.ok) report(r.message)
+        return
+      }
+      if (dataset.file || dataset.url) {
+        const row=button.closest('article')!.dataset
+        const bot=row.owner!,number=Number(row.number),version=Number(row.version)
+        const entry=board.bots.find(o=>o.id===bot)?.rows.find(i=>i.bot===bot && i.number===number && i.version===version)
+        const assets=entry && digestOf(board,entry)?.assets
+        if(!assets?.some(a=>dataset.url?a.url===dataset.url:a.key===dataset.file)) return report('事项已变化，请刷新。')
+        if(dataset.url){
+          const url=new URL(dataset.url)
+          if(url.protocol!=='https:' || url.username || url.password) return report('链接不可用。')
+          const result=await orca.host.call('shell.openExternal',{url:url.href})
+          if(!result.opened) report('未打开链接，请检查宿主确认或权限。')
+          return
+        }
+        const r=await orca.plugin.request('itemFile',{bot,number,version,key:dataset.file!})
         if (!r.ok) report(r.message)
         return
       }
@@ -351,11 +584,33 @@ main.addEventListener('click', async event => {
     finally {button.disabled=false}
     return
   }
+  if(dataset.linesRetry&&board.detail){
+    board.lines.delete(board.digestKey({...board.detail,bot:board.owner}))
+    render()
+    return
+  }
+  if(dataset.route){
+    const row=button.closest('article')!.dataset
+    const head=button.closest('article')!.querySelector<HTMLElement>('.summary')!
+    detailAnchor={id:head.id,top:head.getBoundingClientRect().top}
+    await board.expand(Number(row.number),row.owner)
+    if(board.owner===row.owner&&board.expanded===Number(row.number)){
+      const path=main.querySelector<HTMLElement>('.milestones')
+      path?.focus({preventScroll:true});path?.scrollIntoView({block:'start'})
+    }
+    return
+  }
+  if(dataset.point!==undefined&&board.detail){
+    const d=board.detail,bot=board.owner
+    const p=board.lines.get(board.digestKey({...d,bot}))?.data.points[Number(dataset.point)]
+    if(p?.mode)readItem({bot,number:d.number},board.name(bot),p.mode,d,undefined,'',id,p)
+    return
+  }
   if (dataset.read) {
     const row=button.closest('article')!
     const bot=row.dataset.owner!, number=Number(row.dataset.number)
     const known=board.owner===bot && board.expanded===number ? board.detail : undefined
-    readItem({bot,number},board.name(bot),dataset.read,known)
+    readItem({bot,number},board.name(bot),dataset.read,known,undefined,'',id)
     return
   }
   const expanded = 'item-' + board.owner + '-' + board.expanded
@@ -412,16 +667,23 @@ main.addEventListener('click', async event => {
   }
   focus(id)
 })
+void orca.plugin.request('previous').then(r=>{
+  if(!board.loaded && r.ok && r.data?.rows.length){board.explore.previous=r.data;render()}
+}).catch(()=>{})
 const plan=new RefreshPlan()
 const info=diagnostics(plan)
 watchPanel(board,plan,()=>{
+  clearTimeout(lineTimer)
+  lineJob?.ctrl.abort();lineJob=undefined
+  explore.stop()
   picker.close(false)
   images.abort()
+  pending?.abort()
   snapshot=''
   portraits.clear()
 },()=>{
   const modal=document.querySelector<HTMLDialogElement>('.reader[open]')
   if (!modal || board.paused) return
-  const row=board.rows.find(i=>i.bot===modal.dataset.bot && i.number===Number(modal.dataset.number))
+  const row=board.bots.find(b=>b.id===modal.dataset.bot)?.rows.find(i=>i.number===Number(modal.dataset.number))
   refreshReader(row?.version)
 },info.draw)

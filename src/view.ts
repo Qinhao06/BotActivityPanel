@@ -1,5 +1,6 @@
+import { elapsed,day,byDate,latest,types,files,relations,digestOf,recent,itemMatch } from './stream'
 import { type Board, type Entry, type Stats, running, count, isOpen, sessionState, sessionFilters } from './board'
-import type { Detail, Project } from './protocol'
+import type { Asset, Digest, Detail, Project, Point, Lines } from './protocol'
 import { labels, statusText } from './model'
 
 const icons = {
@@ -42,7 +43,7 @@ function stamp(at: number) {
   return `<time title="${d.toLocaleString('zh-CN')}">${date}</time>`
 }
 const workerLabels: Record<string, string> = {
-  working: '运行中', completed: '已结束', failed: '失败', stopped: '已停止',
+  historical:'历史段', working: '运行中', completed: '已结束', failed: '失败', stopped: '已停止',
   blocked: '受阻', waiting: '等待中', starting: '启动中', lost: '失联'
 }
 const tone = (s: string) => Object.hasOwn(labels, s) || Object.hasOwn(workerLabels, s) ? s : 'other'
@@ -62,6 +63,7 @@ function execution(b:Board,d: Detail) {
         <span class="badge">${esc(w.state==='working' && (!w.ref || !b.dispatches.has(w.ref) || b.dispatches.get(w.ref)?.state==='unknown')?'待核实':w.state==='working' && w.ref && b.dispatches.get(w.ref)?.state==='waiting'?'等待中':Object.hasOwn(workerLabels,w.state)?workerLabels[w.state]:w.state)}</span></div>
       ${w.ref ? `<button class="link" data-read="work-${index}" title="在面板阅读执行对话">读执行对话 · ${esc(w.title)} ›</button>` : esc(w.title)}
       ${w.ref?dispatchWorkspace(b,w.ref,seen):''}
+      ${isOpen(d) && w.latest ? `<p>${esc(w.latest)}</p>`:''}
       ${w.report ? `<details><summary>执行报告</summary><p>${esc(w.report)}</p></details>` : ''}
     </div>`).join('')}</section>`
 }
@@ -75,20 +77,141 @@ function management(b: Board, d: Detail) {
         <div class="row"><button id="cancel">取消</button><button id="submit">确认修改</button></div></section>`
     }).join('')
 }
-function progress(b:Board,d:Detail) {
-  const updates=[
-    ...d.events.filter(e=>e.kind==='评论' || e.kind==='编辑事项'),
-    ...d.workers.map(w=>({at:w.at,text:w.latest})),
-    ...(d.refs??[]).flatMap(ref=>{
-      const info=b.dispatches.get(ref)
-      return info && !info.stale?[{at:info.at,text:info.progress}]:[]
-    })
-  ].filter(e=>e.text?.trim() && e.text!==d.title && e.text!==d.wait && e.text!==d.context)
-    .sort((a,c)=>c.at-a.at)
-  const latest=updates[0]
-  if (!latest) return ''
-  const note=latest.text.trim()
-  return `<div class="progress"><small>最新进展 ${stamp(latest.at)}</small><p>${esc(note.length>154?note.slice(0,150)+'…':note)}</p></div>`
+function asset(a:Asset,id:string) {
+  const title=esc(a.name)
+  if(!a.key && !a.url) return `<small title="${title}">${esc(a.label.replace(/^定位|^查看/,''))} · 不可用</small>`
+  const action=a.url?'外部打开':!(/\.(pdf|png|jpe?g)$/i.test(a.name))?'在访达中显示':'预览'
+  return `<button id="${id}" class="asset" ${a.url?'data-url="'+esc(a.url)+'"':'data-file="'+esc(a.key!)+'"'} title="${action} · ${title}" aria-label="${action} · ${esc(a.label)} · ${title}">${icon(a.url?'open':'folder')}${esc(a.label)}</button>`
+}
+function materials(items:Asset[],id:string,open:boolean) {
+  const primary=items.filter(a=>a.group==='交付物' && (a.key||a.url))
+  const limit=primary[1]?.checksum || primary.length===2 && primary.every(a=>a.url)?2:1
+  const rows=primary.slice(0,open?primary.length:limit).map((a,i)=>asset(a,id+'-primary-'+i))
+  const groups=['交付物','截图与图片','日志','相关材料','历史附件']
+  const more=items.filter(a=>!primary.includes(a))
+  const current=more.filter(a=>a.group!=='历史附件')
+  const count=current.length+Math.max(0,primary.length-limit)
+  if(!open && count) {
+    const only=current.every(a=>a.group===current[0].group) && !primary.length
+    rows.push(`<button class="more" id="${id}-more" data-more="true" title="展开查看交付物与材料">${only?current[0].group+' · '+count:'另 '+count+(current.length?' 份材料':' 份交付')}${icon('down')}</button>`)
+  }
+  if(open) for(const [g,group] of groups.entries()) {
+    const all=more.filter(a=>a.group===group)
+    if(!all.length) continue
+    rows.push(`<details class="files"><summary id="${id}-files-${g}">${group==='交付物'?'不可用的交付物':group} · ${all.length}</summary>
+      <div>${all.map((a,i)=>asset({...a,label:a.label+(all.length>1&&!a.checksum&&!/\.zip$/i.test(a.name)?' '+(i+1):'')},id+'-f-'+g+'-'+i)).join('')}</div></details>`)
+  }
+  return rows.join('')
+}
+function laneSummary(n:Lines){
+  return [n.workers?n.workers+' 条执行线':'',n.rounds?'共 '+(n.rounds+n.workers)+' 轮':'',
+    n.children?n.children+' 个子任务':'',n.active?'执行中 '+n.active+'/'+(n.children+n.workers):n.finished===n.workers+n.children&&n.finished?'全部结束':n.finished?'已结束 '+n.finished:''].filter(Boolean).join(' · ')
+}
+function timeline(b:Board,d:Detail){
+  const record=b.lines.get(b.digestKey({...d,bot:b.owner}))
+  const data=record?.full?record.data:undefined
+  const points=data?.points.length?data.points:d.digest?.timeline||[]
+  const summary=data?laneSummary(data):''
+  if(!points.length&&!summary&&!d.workerCount&&!data?.partial)return ''
+  const years=new Set(points.map(x=>new Date(x.at).getFullYear()))
+  const dates=points.map(x=>new Date(x.at).toLocaleDateString('zh-CN',{...(years.size>1?{year:'numeric' as const}:{}),month:'numeric',day:'numeric'}))
+  const spans=dates[0]!==dates.at(-1)
+  const ids=new Map<string,number>()
+  function node(p:Point,k:number){
+    const depth=p.depth||0,stamp=new Date(p.at)
+    const label=stamp.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})
+    const head=depth?(p.parent&&p.parent!=='主线'&&!/完成|失败|已结束|进展/.test(p.kind)?esc(p.parent.split(' · ')[0])+' → ':'')+esc(p.name||'执行者'):''
+    const title=p.mode==='chat'?'定位主聊原文':p.mode==='activity'?'定位事项原文':p.branch?'读子任务对话':'读执行对话'
+    const key=p.at+'-'+depth+'-'+(p.lane||0)
+    const index=ids.get(key)||0
+    ids.set(key,index+1)
+    const inner=`<span class="line-head">${head?'<b>'+head+'</b>':''}<span>${esc(p.kind)}</span>${p.mode?icon('open'):''}</span>${p.text?'<span class="line-text">'+esc(p.text)+'</span>':''}`
+    const action=p.mode?`<button class="line-body" id="point-${d.number}-${key}-${index}" data-point="${k}" title="${title}">${inner}</button>`:`<div class="line-body">${inner}</div>`
+    return (spans&&dates[k-1]!==dates[k]?'<li class="line-date">'+dates[k]+'</li>':'')+
+      `<li class="line-event level-${Math.min(3,depth)} lane-${(p.lane||0)%3}" data-at="${p.at}"><time title="${esc(stamp.toLocaleString('zh-CN'))}">${label}</time><div class="line-track">${action}</div></li>`
+  }
+  return `<section class="milestones" tabindex="-1"><h3>时间线${summary?'<small>'+summary+'</small>':''}</h3>
+    ${data?.native?'<small class="line-limit">原生子线仅显示名称和状态，暂无独立正文。</small>':''}
+    ${!data?'<small role="status">正在核对执行记录…</small>':''}
+    <ol>${points.map(node).join('')}</ol>
+    ${data?.partial?'<button class="link" data-lines-retry="true">部分记录未核实 · 重试</button>':''}</section>`
+}
+function clock(start:number|undefined,label='会话活跃') {
+  const value=elapsed(start)
+  return value?'<small class="elapsed" data-start="'+start+'" title="'+label+'起点 · '+new Date(start!).toLocaleString('zh-CN')+'">'+label+' '+value+'</small>':''
+}
+function linked(b:Board,i?:Entry){
+  if(i&&!i.direct?.length)return ''
+  const query=!i?b.keyword.trim():''
+  const list=relations(b,i).filter(({row:r})=>!query || (/^#?\d+$/.test(query)?
+    r.number===Number(query.replace('#','')):!!itemMatch(r,digestOf(b,r),query,b.name(r.bot))))
+  const x=b.explore
+  if(!list.length&&!x.pending&&!x.unresolved)return ''
+  return `<details class="trace"${query?' open':''}><summary>${i?'关联派发与同项目事项':'项目历次事项'} · ${!list.length&&(x.pending||x.unresolved)?'—':list.length}${x.pending?' · 核对中':''}</summary>
+    ${list.map(({row:r,role})=>`<button class="trail" id="trail-${esc(r.bot)}-${r.number}" data-jump="${r.number}" data-who="${esc(r.bot)}"><small>${role} · ${esc(b.name(r.bot))} #${r.number}</small>${esc(r.title)}</button>`).join('')}
+    ${x.unresolved?'<button class="link" data-rescan="true">'+esc(x.traceReason||'部分来源待核实')+' · 重试</button>':''}</details>`
+}
+function head(label:string,action='',id=''){
+  return `<div class="block-title"><h3>${label}</h3>${action?`<button class="link" id="${id}">${action} ›</button>`:''}</div>`
+}
+function library(b:Board){
+  const x=b.explore,full=!!x.library
+  const rows=full?b.rows.slice().sort(byDate):recent(b).slice(0,8)
+  const groups=files(b,rows,x.library||'全部',full)
+  const total=groups.reduce((n,g)=>n+g.assets.length,0)
+  const controls=full?`<div class="types">${types.map((t,i)=>`<button id="type-${i}" data-type="${t}" aria-pressed="${x.library===t}">${t===x.library?'✓ ':''}${t}</button>`).join('')}</div>
+      <small role="status">${x.busy?'查找中 · ':''}${total} 份${x.partial||b.partial?' · 部分来源不可用':''}${!x.busy&&!total&&!x.partial&&!b.partial?' · 没有此类文件或链接':''}</small>${x.partial?'<button class="link" data-rescan="true">重试</button>':''}`:''
+  const title=full?head('交付与附件','返回','leave-library'):head(groups.length?'最近交付':'交付与附件','查看全部','library')
+  return `<section class="shelf">${title}${controls}${(full?groups:groups.slice(0,2)).map(({i,assets})=>{
+    const key='shelf-'+esc(i.bot)+'-'+i.number
+    const titled=!full&&assets.some(a=>/\.(pdf|html?)$/i.test(a.name))
+    const notes=full?[...new Set(assets.map(a=>a.group))].sort((a,c)=>Number(c==='交付物')-Number(a==='交付物')):['交付物']
+    return `<article class="${full?'collection':titled?'document':'compact'}" data-item="${key}" data-number="${i.number}" data-owner="${esc(i.bot)}" data-version="${i.version}">
+      <button id="${key}" data-jump="${i.number}" data-who="${esc(i.bot)}" class="from" title="${esc(i.title)}"><span class="cut">${titled?esc(i.title):esc(b.name(i.bot))+(full?'　'+esc(i.title):'')}</span><b>${titled?esc(b.name(i.bot))+' · ':''}#${i.number} ›</b></button>
+      ${notes.map(g=>{
+        const a=assets.filter(v=>v.group===g)
+        const buttons=a.map((v,k)=>asset({...v,label:full && !v.url?(v.checksum?'校验 · ':'')+v.name:titled&&/\.pdf$/i.test(v.name)?'预览 PDF':titled&&/\.html?$/i.test(v.name)?'定位 HTML':v.label},key+'-asset-'+assets.indexOf(v)))
+        if(!full)return buttons.slice(0,2).join('')+(buttons.length>2?`<button class="link" data-who="${esc(i.bot)}" data-jump="${i.number}">另 ${buttons.length-2} 份交付</button>`:'')
+        return `<details ${a.length<=2?'open':''}><summary>${g} · ${a.length}</summary>${buttons.join('')}</details>`
+      }).join('')}</article>`
+  }).join('')}</section>`
+}
+function marked(text:string,q:string){
+  const needle=q.trim().replace(/\s+/g,' ')
+  const at=text.toLowerCase().indexOf(needle.toLowerCase())
+  return at<0?esc(text):esc(text.slice(0,at))+'<mark>'+esc(text.slice(at,at+needle.length))+'</mark>'+esc(text.slice(at+needle.length))
+}
+function results(b:Board){
+  const x=b.explore
+  if(!b.keyword.trim()||/^#?\d+$/.test(b.keyword.trim()))return ''
+  const count=x.hits.length
+  const narrow=!b.projectMode&&b.filter!=='all'
+  return `<div class="query"><div role="status"><small>${x.busy?'搜索中 · '+x.scanned+'/'+(x.total||'…')+' 批':x.partial||b.partial||x.outdated?'部分结果':'搜索完成'} · ${count} 条消息${x.partial?' · '+x.partial+' 处受限':''}</small>
+    ${x.outdated?'<small>事项已更新</small>':''}
+    ${!x.busy?'<button data-rescan="true" class="link">重查</button>':''}</div>
+    ${x.partial?`<small class="limits">${esc([...x.limits].join(' · '))}</small>`:''}
+    ${narrow?'<button class="link" id="include">含主聊，查全部状态 ›</button>':''}
+    ${x.hits.slice(0,x.more).map((h,k)=>`<button class="hit" id="hit-${k}" data-hit="${k}"><small>${esc(h.label)} · ${h.role==='user'?'你':'回复'} ${stamp(h.at||0)}</small><span>${marked(h.text,b.keyword)}</span></button>`).join('')}
+    ${count>x.more?'<button class="link" id="more-hits">更多消息 ›</button>':''}</div>`
+}
+function dated(b:Board,rows:Entry[]) {
+  let prior=''
+  return rows.map(i=>{
+    const label=day(latest(i)),title=prior!==label?'<div class="day">'+esc(label)+'</div>':''
+    prior=label
+    return title+card(b,i,true)
+  }).join('')
+}
+function sessionLine(b:Board,x:Stats) {
+  const h=b.inventory?.homes.find(h=>h.bot===x.name)
+  if(x.chat!=='忙碌' || !h || x.stale)return ''
+  return (h.working||[]).map((id,n)=>{
+    const live=h.live?.find(l=>l.id===id)
+    const home=b.activeHome(x)===id
+    const subject=live?.topic
+    return `<div class="chatline">${subject?`<span>最近请求 · ${esc(subject)}</span>`:''}
+      ${clock(live?.start,home?'主聊活跃':'会话活跃')}<button class="link" id="${b.bot&&home?'active-home':'live-'+esc(x.id)+'-'+n}" data-who="${esc(x.id)}" ${home?'data-active':'data-thread'}="${esc(id)}">${home?'打开主聊':'读会话 '+(n+1)} ›</button></div>`
+  }).join('')
 }
 function detail(b: Board, d: Detail) {
   const ask = d.context || d.decisions.length
@@ -96,11 +219,13 @@ function detail(b: Board, d: Detail) {
     ${d.decisions.map(q=>`<b>${esc(q.question)}</b>
       ${q.choices.length?`<ol>${q.choices.map(c=>`<li>${esc(c)}</li>`).join('')}</ol>`:''}`).join('')}</section>` : ''}
     ${d.wait ? `<section class="question"><b>等待原因</b><p>${esc(d.wait)}</p></section>` : ''}
-    ${(d.files??[]).map(f=>f.key?`<button class="link file" data-file="${esc(f.key)}">${icon('open')}${esc(f.name)}</button>`:`<small>${esc(f.name)} · 原会话附件</small>`).join('')}
+    ${timeline(b,d)}${linked(b,{...d,bot:b.owner})}
+    <div class="context-links"><button class="link" data-read="activity" title="查看事项活动全文">事项活动全文</button>
+      ${d.chat?`<button class="link" id="chat">${d.homeChat?'打开主聊':'打开所属聊天'}${icon('open')}</button>`:''}</div>
+    ${d.workers.length?`<details><summary>执行记录 · ${d.workers.length}</summary>${execution(b,d)}</details>`:''}
     ${d.doneMeans ? `<details class="criteria"><summary>完成标准<span class="cut">${esc(d.doneMeans)}</span></summary><p>${esc(d.doneMeans)}</p></details>`:''}
     ${d.description && d.description!==d.doneMeans ? `<details><summary>说明</summary><p>${esc(d.description)}</p></details>`:''}
     ${d.closeNote ? `<details><summary>关闭说明</summary><p>${esc(d.closeNote)}</p></details>`:''}
-    ${execution(b,d)}
     ${d.limited ? '<small>部分内容已省略，请在原事项查看完整记录。</small>' : ''}
     ${management(b,d)}
     <button class="link" id="fold">收起详情 ${icon('down')}</button>`
@@ -124,38 +249,49 @@ function workBranch(b:Board,entry:Entry) {
     const info=b.dispatches.get(ref)
     const project=info && b.projects.find(p=>p.spaces.some(w=>w.id===info.space))
     const executor=entry.executors?.find(x=>x.ref===ref)
-    return {info,project,executor,ref}
+    const live=info?.session?project?.spaces.filter(w=>w.id===info.space&&!w.uncertain)
+      .flatMap(w=>w.tasks.filter(t=>t.session===info.session && t.state==='working' && t.start && (!info.start || t.start>=info.start))):[]
+    return {info,project,executor,ref,started:live?.length===1?live[0].start:undefined}
   })
-  const last=workers.map(w=>w.info).filter(i=>i?.progress).sort((a,c)=>Number(!!a!.stale)-Number(!!c!.stale) || c!.at-a!.at)[0]
-  const message=entry.status==='needs_you'||entry.status==='waiting' ? entry.preview : last?.progress || entry.preview
   return `<div class="work-tree">
-    ${status && status!==b.state(owner) && status!=='需我决定' && status!=='等待' ? workLabel(status):''}
-    ${workers.map(({info,project,executor,ref})=>{
+    ${!workers.length && status && status!==b.state(owner) && status!=='需我决定' && status!=='等待' ? workLabel(status):''}
+    ${workers.map(({info,project,executor,ref,started})=>{
       const label=`${icon('folder')}<span>${esc(project?.name??'项目待核实')} · ${esc(executor?.agent||'执行者')}${executor?' '+(executor.index+1):''} · ${statusLabel(info?.stale?'已过期':info?.state==='working'?'执行中':info?.state==='waiting'?'等待':'待核实')}</span>`
-      return executor?`<div class="dispatch-links"><button class="link branch" data-read="work-${executor.index}" title="在面板阅读执行对话">${label} ›</button>${dispatchWorkspace(b,ref,seen)}</div>`:`<small class="branch">${label}</small>`
+      return `<div class="dispatch-links"><small class="branch">${label}</small>${info?.state==='working'&&!info.stale?clock(started||info.start,started?'执行活跃':'本次派发'):''}${executor&&info&&!info.stale?`<button class="link" data-read="work-${executor.index}">读执行 ›</button>`:''}${workers.length>1&&info?.progress&&!info.stale?`<small>${esc(info.progress)}</small>`:''}${dispatchWorkspace(b,ref,seen)}</div>`
     }).join('')}
-    ${message && message!==entry.title ? `<span class="preview">${last?.progress===message ? (last.stale?'上次 · ':'')+stamp(last.at)+' ':''}${esc(message)}</span>`:''}
   </div>`
 }
-function card(b: Board, entry: Entry) {
+function card(b: Board, entry: Entry,inline=false) {
   const open = b.expanded === entry.number && b.owner === entry.bot
   const d = open && b.detail
   const i = d || entry
-  return `<article class="${tone(i.status)}" data-item="${esc(entry.bot)}-${i.number}" data-owner="${esc(entry.bot)}" data-number="${i.number}">
-    <button class="summary" id="item-${esc(entry.bot)}-${i.number}" data-owner="${esc(entry.bot)}" data-number="${i.number}" aria-expanded="${open}">
+  const key='item-'+esc(entry.bot)+'-'+i.number
+  const data=i.digest || digestOf(b,entry)
+  const hit=itemMatch(entry,data,b.keyword,b.name(entry.bot))
+  const recentProgress=(entry.refs??[]).map(ref=>b.dispatches.get(ref)).filter(x=>x&&!x.stale&&x.progress).sort((a,c)=>c!.at-a!.at)[0]
+  const progress=(entry.refs?.length||0)<2 && recentProgress && i.status==='in_progress' && recentProgress.at>(data?.at||0) && recentProgress.progress!==i.title?recentProgress.progress:''
+  const summary=progress || data?.summary || (d && !data && isOpen(i)?d.events.find(e=>e.kind==='评论')?.text:'') || i.preview
+  const caption=progress?'执行进展':data?.caption||'最新进展'
+  const assets=data?.assets || (d?d.files??[]:[]).map(f=>({...f,label:f.name,group:'相关材料' as const}))
+  const promoted=!open&&b.dynamic&&files(b,recent(b).slice(0,8)).slice(0,2).some(g=>g.i.bot===entry.bot&&g.i.number===entry.number)
+  const lines=b.lines.get(b.digestKey(entry))?.data
+  const label=(lines&&laneSummary(lines))||(entry.workerCount?entry.workerCount+' 条派发记录':'')
+  const mode=i.chatId?'chat':i.workerCount && i.readableWorker!==false?'work-'+(i.readableWorker??0):'activity'
+  return `<article class="${tone(i.status)}" data-item="${esc(entry.bot)}-${i.number}" data-owner="${esc(entry.bot)}" data-number="${i.number}" data-version="${i.version}">
+    <button class="summary" id="${key}" data-owner="${esc(entry.bot)}" data-number="${i.number}" aria-expanded="${open}">
       <span class="row">
-        <span class="badge">${esc(statusText(i.status))}</span><small class="origin">#${i.number}</small>
-        ${stamp(i.updated)}${icon('down')}
+        <span class="badge">${icon(Object.hasOwn(icons,i.status)?i.status as keyof typeof icons:'all')}${esc(statusText(i.status))}</span><small class="origin">#${i.number}</small>
+        ${inline&&!b.bot?`<small class="cut">${esc(b.name(entry.bot))}</small>`:''}${i.status==='in_progress'&&!b.bots.find(o=>o.id===entry.bot)?.stale?clock(data?.start,'事项持续'):''}${stamp(latest(entry))}${icon('down')}
       </span>
       <strong title="${esc(i.title)}">${esc(i.title)}</strong>
-      ${!isOpen(i) && !open && i.preview && i.preview !== i.title ? `<span class="preview">${esc(i.preview)}</span>` : ''}
+      ${summary && summary!==i.title && !(d && (d.wait===summary||d.context===summary||d.decisions.some(q=>q.question===summary)))?`<span class="preview${data?.qualified?' qualified':''}" title="${esc(summary)}">${open?`<b>${esc(caption)}</b>`:''}${esc(summary)}</span>`:''}
     </button>
-    ${d?progress(b,d):open?'':workBranch(b,{...i,bot:entry.bot})}
+    ${hit?`<small class="found">${hit.label} · ${marked(hit.value,b.keyword)}</small>`:''}
+    ${workBranch(b,entry)}
+    ${!open&&label?`<button class="line-jump" id="${key}-route" data-route="true">${icon('flow')}<span>${esc(label)}</span>时间线 ›</button>`:''}
     <div class="read-links">
-      ${i.chatId ? '<button data-read="chat" title="在面板连续阅读聊天">读对话</button>':''}
-      ${!open && (!i.executors?.length || !isOpen(i)) && i.workerCount && i.readableWorker!==false ? `<button data-read="work-${i.readableWorker??0}">执行对话${i.workerCount>1?' · '+i.workerCount:''}</button>`:''}
-      <button data-read="activity" title="查看事项活动全文">事项活动</button>
-      ${d && d.chat ? `<button id="chat">${d.homeChat?'打开主聊':'打开所属聊天'}${icon('open')}</button>`:''}
+      ${materials(promoted?assets.filter(a=>a.group!=='交付物'):assets,key,open)}
+      <button id="${key}-read" class="read" data-read="${mode}" title="在面板切换对话与事项活动">${mode==='activity'?'读活动':'读对话'} ›</button>
     </div>
     ${open ? `<div class="detail">${notices(b)}${d ? detail(b,d) : b.syncing ? '<small role="status">正在读取详情…</small>' : ''}</div>` : ''}
   </article>`
@@ -166,6 +302,7 @@ function quantity(b:Board,n:number) {
   return count(n,b.partial || b.metric==='busy' && b.bots.some(x=>x.chat==='未知'))
 }
 function empty(b:Board) {
+  if(b.keyword&&(b.explore.busy||b.explore.hits.length||b.explore.partial||b.explore.outdated))return ''
   const search=!!b.keyword.trim()
   const restoring=search||b.filter!=='open'
   const bot=b.bots.find(x=>x.id===b.bot)
@@ -176,13 +313,21 @@ function empty(b:Board) {
   const history=b.rows.filter(i=>!isOpen(i)).length
   const link=search?'<button id="clear">清空搜索</button>':!restoring && !b.projectMode && history?
     '<button id="history">查看已结束 · '+quantity(b,history)+' ›</button>':''
-  return `<div class="empty" role="status">${icon(partial?'alert':search?'filter':busy?'bot':'done')}<span>${title}</span>${link}</div>`
+  const home=busy && !partial && b.activeHome(bot)
+  return `<div class="empty" role="status">${icon(partial?'alert':search?'filter':busy?'bot':'done')}<span>${title}</span>${home?`<button id="active-home" data-active="${esc(home)}">打开主聊 ${icon('open')}</button>`:''}${link}</div>`
 }
 export function items(b: Board) {
+  if(b.spotlight) {
+    const i=b.bots.find(x=>x.id===b.owner)?.rows.find(r=>r.number===b.expanded)
+    return '<button class="link" id="return-source">‹ 返回原位置</button>'+(i?'<section class="owner">'+card(b,i,true)+'</section>':'<small>来源已变化，请刷新。</small>')
+  }
   if (b.projectMode) {
     const list=b.visibleProjects
-    return list.length?`<div class="group">${list.map(p=>project(b,p)).join('')}</div>`:empty(b)
+    const history=b.filter==='open'?linked(b):''
+    const none=!b.keyword && list.length && list.every(p=>p.spaces.every(w=>!w.tasks.length&&!w.uncertain))&&!b.inventory?.incomplete
+    return results(b)+(list.length||history?`<div class="group">${none&&history?'<small>当前无会话，可查看项目历次事项</small>':''}${list.map(p=>project(b,p)).join('')}${history}</div>`:empty(b))
   }
+  if(b.explore.library)return library(b)
   const visible = b.visible
   const search = !!b.keyword.trim()
   const pages = Math.ceil(visible.length/b.size)
@@ -196,13 +341,18 @@ export function items(b: Board) {
     if (!groups.has(item.bot)) groups.set(item.bot,[])
     groups.get(item.bot)!.push(item)
   }
-  const overview=!reset && !offset
+  const overview=b.dynamic && !offset
+  // Only remove a proven live child on its own workspace. Never suppress a
+  // different task simply because it shares the project or the display name.
+  const childSessions=page.flatMap(i=>isOpen(i)&&!b.bots.find(x=>x.id===i.bot)?.stale?
+    b.lines.get(b.digestKey(i))?.data.sessions||[]:[])
   const separate=overview ? b.projects.map(p=>({...p,spaces:p.spaces.flatMap(w=>{
     // Extract unlinked work. A project with extra workers stays discoverable;
     // assigned dispatch summaries live only on their item.
     const linked=[...b.dispatches.values()].filter(d=>d.space===w.id)
     const tasks=w.tasks.filter(t=>['working','blocked','waiting'].includes(t.state) &&
-      !linked.some(d=>t.session && d.session===t.session))
+      !linked.some(d=>t.session && d.session===t.session) &&
+      !(!w.uncertain && t.session && childSessions.filter(c=>c.space===w.id&&c.session===t.session&&(!t.start||t.start>=c.start)).length===1))
     return tasks.length ? [{...w,tasks}] : []
   })})).filter(p=>p.spaces.length) : []
   const assigned=new Map<string,Project[]>()
@@ -216,17 +366,30 @@ export function items(b: Board) {
   }
   if (overview) for (const x of b.scope) if (!groups.has(x.id) &&
       (!b.bot && (x.chat==='忙碌' || x.chat==='等待') || assigned.has(x.id)) && !x.rows.some(isOpen)) groups.set(x.id,[])
+  const urgent=overview?page.filter(i=>['needs_you','waiting'].includes(i.status)):[]
   const grouped=Array.from(groups,([id,entries])=>{
     const bot=b.bots.find(x=>x.id===id)!
+    const active=entries.filter(i=>!urgent.includes(i))
+    if(overview&&!active.length&&!assigned.has(id)&&!['忙碌','等待','未知'].includes(bot.chat))return ''
     return `<section class="owner">
       ${!b.bot?ownerRow(b,bot):''}
-      ${entries.map(i=>card(b,i)).join('')}
+      ${overview?sessionLine(b,bot):''}${active.map(i=>card(b,i)).join('')}
       ${(assigned.get(id)??[]).map(p=>project(b,p,true)).join('')}
     </section>`
   }).join('')
   const other=independent.length ? `<section class="independent"><h3>${b.linkIssues.length || b.bots.some(x=>x.rows.some(i=>i.active>(i.refs?.length||0))) || independent.some(p=>p.spaces.some(w=>b.links(w).length))?'项目会话':'独立项目'}</h3>${independent.map(p=>project(b,p,true)).join('')}</section>`:''
   const unknown=overview && !b.bot && !b.metric ? b.bots.filter(x=>x.chat==='未知' && !groups.has(x.id) && !x.rows.some(isOpen)).map(x=>ownerRow(b,x)).join(''):''
-  return `${pin}${grouped || other ? grouped+other : empty(b)}
+  const done=recent(b)
+  const show=overview?done.slice(0,4):[]
+  const attention=urgent.length?head('需决定与等待 · '+urgent.length)+'<section class="owner">'+urgent.map(i=>card(b,i,true)).join('')+'</section>':''
+  const past=overview && (done.length || b.rows.length)?library(b)+(show.length?head('最近完成','查看已结束 · '+quantity(b,b.filterCounts.closed),'history')+'<section class="owner">'+dated(b,show)+'</section>':''):''
+  const single=b.bots.find(x=>x.id===b.bot)
+  const active=overview&&single&&!single.rows.some(isOpen)&&single.chat==='忙碌'&&!assigned.has(single.id)?'<small>会话进行中，暂无待办事项</small>'+sessionLine(b,single):''
+  const now=active+grouped+other
+  const selected=overview?attention+(now?head('当前动态')+now:!attention&&!show.length?empty(b):'')+past:
+    !page.length?empty(b):'<section class="owner">'+dated(b,page)+'</section>'
+  const hidden=b.expanded&&!page.some(i=>i.bot===b.owner&&i.number===b.expanded)&&!show.some(i=>i.bot===b.owner&&i.number===b.expanded)
+  return `${results(b)}${hidden?pin:''}${selected}
   ${pages > 1 ? `<div class="row pager">
     <button id="prev" ${!b.pageIndex ? 'disabled' : ''}>上一页</button>
     <small>${b.pageIndex+1} / ${pages} 页</small><button id="next" ${b.pageIndex+1===pages ? 'disabled' : ''}>下一页</button>
@@ -282,8 +445,8 @@ function project(b: Board, p: Project, standalone=false) {
     const state=sessionFilters[sessionState(t.state)]
     const id=encodeURIComponent(JSON.stringify([key,w.id,t.session,quick]))
     const link=readable?`<button id="session-${id}" class="link session" ${data} title="在面板阅读 · ${title}">${title}<span aria-hidden="true">›</span></button>`:title
-    if (quick) return link
-    return `<div class="task"><small class="${t.state==='working'?'live':state==='等待输入'?'hold':''}">${state} · ${esc(t.agent)}${readable?' · 面板阅读':''}</small>
+    if (quick) return link+(t.state==='working'?clock(t.start):'')
+    return `<div class="task"><small class="${t.state==='working'?'live':state==='等待输入'?'hold':''}">${state} ${t.state==='working'?clock(t.start):''} · ${esc(t.agent)}${readable?' · 面板阅读':''}</small>
       ${link}${readable && t.kind==='terminal' && t.state==='working'?`<button class="link" data-terminal="true" ${data}>定位终端 ${icon('open')}</button>`:''}</div>`
   }
   const first=standalone && rows.find(w=>w.tasks.length)
@@ -311,13 +474,18 @@ function project(b: Board, p: Project, standalone=false) {
     ${inner}</details>${first?`<div class="quick">${session(first,first.tasks.find(t=>t.state==='working')??first.tasks[0],true)}</div>`:''}`
 }
 function warnings(b:Board) {
-  const issues=[...new Set([b.directoryIssue,...b.warnings,...b.scope.map(x=>x.issue && x.name+' · '+x.issue)].filter(Boolean))]
-  if (!b.syncIssue && !issues.length && !b.linkIssues.length) return ''
-  issues.push(...b.linkIssues)
-  const time=b.synced ? new Date(b.synced).toLocaleTimeString('zh-CN',{hour12:false}) : ''
-  return `<details class="warnings" id="issues"><summary>${b.syncIssue?'读取失败':b.linkIssues.length?'部分派发待核实':'数据范围有限'}${b.syncIssue && time?' · 部分数据已过期':''}</summary>
+  const all=!b.bot && !b.metric
+  const failure=b.scopeFailure
+  const scopeNotes=all?b.warnings:b.projectMode?(failure?['项目数据不完整，请刷新核对。']:[]):
+    [b.detailIssue,...b.scope.flatMap(x=>b.warnings.filter(msg=>msg.startsWith(x.name+' · ')))]
+  const issues=[...new Set([b.projectMode?'':b.directoryIssue,...scopeNotes,...b.scope.map(x=>x.issue && x.name+' · '+x.issue)].filter(Boolean))]
+  const links=b.linkIssues
+  if (!failure && !issues.length && !links.length) return ''
+  issues.push(...links)
+  const time=failure && b.synced ? new Date(b.synced).toLocaleTimeString('zh-CN',{hour12:false}) : ''
+  return `<details class="warnings${issues.some(t=>/无权限|授权/.test(t))?' urgent':''}" id="issues"><summary>${failure?'读取失败':links.length?'部分派发待核实':'数据范围有限'}${failure && time?' · 部分数据已过期':''}</summary>
     ${issues.map(i=>`<p>${esc(i)}</p>`).join('') || esc(b.syncIssue)}
-    ${time?`<p>上次完整读取 ${time}</p>`:''}
+    ${time?`<p>上次读取列表 ${time}</p>`:''}
     <button id="sync-retry">重试</button></details>`
 }
 // Use the same disambiguation in the menu, status controls and current scope.
@@ -342,7 +510,22 @@ function profile(b:Board) {
     <span class="profile-info">${info}</span></div>
     ${bot?.chatIssue?`<small class="why">${esc(bot.chatIssue)}</small>`:''}`
 }
+// Keep the initial project order in this strip across status-driven
+// resorting of the activity list. Match by project identity, never name.
+const stripOrder=new WeakMap<Board,string[]>()
+function stripProjects(b:Board){
+  const byId=new Map(b.projects.map(p=>[p.id,p]))
+  const list:Project[]=[]
+  for(const id of stripOrder.get(b)||[]){
+    const p=byId.get(id)
+    if(p){list.push(p);byId.delete(id)}
+  }
+  list.push(...byId.values())
+  stripOrder.set(b,list.map(p=>p.id))
+  return list
+}
 function overview(b:Board) {
+  const decisions=b.bots.reduce((sum,o)=>sum+o.rows.filter(i=>i.status==='needs_you').length,0)
   const busy=b.bots.filter(x=>b.busyBot(x))
   const incomplete=!!b.directoryIssue || !!b.directory?.incomplete
   const unknown=incomplete || b.bots.some(x=>x.chat==='未知' || x.issue || x.rows.some(i=>i.active>b.work(i).length))
@@ -368,16 +551,16 @@ function overview(b:Board) {
           const title=esc(displayName(x,b.bots)+' · '+state)
           const cls=busy.includes(x)?x.chat==='忙碌'?'on':'on delegated':x.chat==='未知'||state.includes('核实')?'unsure':x.chat==='等待'?'attention':''
           return `<button id="ring-${esc(x.id)}" class="ring ${cls}" data-ring="${esc(x.id)}" aria-label="${title}" title="${title}" aria-pressed="${b.bot===x.id}">${portrait(x)}</button>`
-        }).join('') || '<small>无记录</small>'}</div>
+        }).join('') || '<small>无记录</small>'}<button class="decide ${decisions?'hold':''}" id="decide" aria-label="全局需我决定 ${count(decisions,incomplete)}">待决定 ${count(decisions,incomplete||b.bots.some(o=>o.issue))}</button></div>
       </div>
       <div class="gauge">
         ${stat('running','运行项目',count(projects.length,uncertain),count(b.projects.length,partial),'筛选正在运行的项目')}
-        <div class="strips">${b.projects.map(p=>{
+        <div class="strips" role="group" aria-label="切换项目">${stripProjects(b).map(p=>{
           const active=running(p)
           const state=active?'执行中':p.spaces.some(w=>w.uncertain)||partial?'待核实':p.spaces.some(w=>w.tasks.some(t=>['waiting','blocked'].includes(t.state)))?'等待输入':'空闲'
           const title=esc(displayName(p,b.projects)+' · '+state)
           const key='project:'+p.id
-          return `<button id="strip-${esc(p.id)}" class="strip ${active?'on':state==='待核实'?'unsure':state==='等待输入'?'attention':''}" data-metric="${esc(key)}" aria-pressed="${b.metric===key}" title="${title}" aria-label="${title}"></button>`
+          return `<button id="strip-${esc(p.id)}" class="strip ${active?'on':state==='待核实'?'unsure':state==='等待输入'?'attention':''}" data-metric="${esc(key)}" aria-pressed="${b.metric===key}" title="${title}" aria-label="${title}"><span class="cut">${esc(displayName(p,b.projects))}</span></button>`
         }).join('')||'<small>无记录</small>'}</div>
       </div>
     </div>
@@ -386,16 +569,16 @@ function overview(b:Board) {
 }
 
 export function view(b: Board) {
-  if (!b.loaded) return `<div class="row">${notices(b)||'<small>正在读取看板…</small>'}${button('refresh','refresh','刷新')}</div>`
-  const label=b.filters[b.filter]
+  if (!b.loaded) return `<section class="loading"><div class="row"><small>${b.explore.previous?.rows.length?'上次快照 · 正在更新':'正在读取看板…'}</small>${button('refresh','refresh','刷新')}</div>${b.explore.previous?.rows.map(i=>`<p>${esc(i.bot)} · #${i.number}<br>${esc(i.title)}</p>`).join('')||'<i></i><i></i><i></i>'}</section>`
+  const label=b.explore.library?'交付':b.dynamic?'动态':b.filters[b.filter]
   const value=quantity(b,b.filterCounts[b.filter]??0)
-  const placeholder=b.projectMode?'工作区或会话':b.filter==='open'||b.filter==='all'?'搜事项，含历史':'标题 · 编号跨状态'
+  const placeholder=b.projectMode?'工作区、会话、事项编号':b.filter==='open'||b.filter==='all'?'搜事项、文件和对话':'标题 · 编号跨状态'
   return `${overview(b)}
     <div class="tools" id="toolbar">
       <button id="pick-scope" data-picker="scope" class="picker ${b.filter!=='open'?'chosen':''}" aria-label="筛选 · ${label} · ${value}" aria-expanded="false" aria-controls="picker-menu" aria-haspopup="menu">
-        <span>${label}</span><b>${value}</b>${icon('down')}</button>
-      <button id="reset" title="还原筛选" aria-label="还原筛选" ${b.filter!=='open'&&!b.keyword.trim()?'':'hidden'}>${icon('close')}</button>
-      <input id="search" type="search" aria-label="${b.projectMode?'查找当前项目内的工作区或会话':'搜索事项，编号跨状态，清空恢复筛选'}" maxlength="120" placeholder="${placeholder}" value="${esc(b.keyword)}">
+        <span>${label}</span><b>${b.dynamic||b.explore.library?'':value}</b>${icon('down')}</button>
+      <button id="reset" title="还原筛选" aria-label="还原筛选" ${(b.filter!=='open'||b.explicit||b.explore.library)&&!b.keyword.trim()?'':'hidden'}>${icon('close')}</button>
+      <input id="search" type="search" aria-label="${b.projectMode?'查找当前项目内的工作区、会话或消息':'搜索事项、附件和会话，编号跨状态，清空恢复筛选'}" maxlength="120" placeholder="${placeholder}" value="${esc(b.keyword)}">
       ${button('refresh','refresh','刷新')}
     </div>
     ${warnings(b)}${!b.expanded ? notices(b) : ''}
@@ -407,12 +590,18 @@ type Choice={key:string;active:boolean;selected:boolean;html:string;group?:strin
 export function choices(b:Board,kind:Picker):Choice[] {
   if (kind==='scope') {
     const counts=b.filterCounts
-    return Object.entries(b.filters).map(([key,label],index)=>{
+    const options:Choice[]=Object.entries(b.filters).map(([key,label],index)=>{
       const glyph=key==='open'?'all':key==='working'?'in_progress':key==='idle'?'done':key==='unknown'?'alert':key==='all'?'flow':key as keyof typeof icons
       const group=index===0?(b.projectMode?'会话范围':'常用范围'):index===(b.projectMode?1:3)?'具体状态':undefined
-      return {key,group,active:false,selected:key===b.filter,html:`<span class="mark ${key}">${icon(glyph)}</span>
+      return {key,group,active:false,selected:key===b.filter&&!b.dynamic&&!b.explore.library,html:`<span class="mark ${key}">${icon(glyph)}</span>
         <span>${label}</span><small>${quantity(b,counts[key])}</small>`}
     })
+    if(!b.projectMode){
+      options[0].group=undefined
+      options.unshift({key:'dynamic',group:'常用范围',active:false,selected:b.dynamic,html:'<span class="mark">'+icon('flow')+'</span><span>动态概览</span><small></small>'})
+      options.splice(4,0,{key:'files',active:false,selected:!!b.explore.library,html:'<span class="mark">'+icon('folder')+'</span><span>交付与附件</span><small></small>'})
+    }
+    return options
   }
   const bots=kind==='bots'
   const list=bots?b.bots:b.projects

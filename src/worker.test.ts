@@ -50,7 +50,8 @@ test('counts use server totals only, missing or invalid done totals stay unknown
   const p = await adapter.list('x','done','')
   assert.equal(p.counts.done,42)
   assert.equal(p.counts.planned,0)
-  assert.equal(p.items[0].preview,'progress')
+  assert.equal(p.items[0].preview,'')
+  assert.equal(p.items[0].active,0)
   for (counts of [undefined, {}, {done:-1}, {done:'4'}, {done:null}]) {
     assert.equal((await adapter.list('x','done','')).counts.done,undefined)
   }
@@ -79,7 +80,6 @@ test('open uses only the verified owner and chat from the item, not input text',
   assert.deepEqual(calls.at(-1), ['chats', 'open', 'chat7', '--bot', 'test', '--focus'])
 })
 
-// Run this read-only integration check explicitly. Assert on aggregates, never on private strings.
 test('catalog deduplicates IDs and rejects ambiguous names, wrong page owners and invalid continuation', async()=>{
   const x={id:'x',name:'one'}
   const adapter=createAdapter(async()=>({bots:[x,x,{id:'y',name:'one'}],botId:'x'}))

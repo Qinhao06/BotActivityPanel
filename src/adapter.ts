@@ -1,3 +1,4 @@
+import { digest, short, initial } from './digest'
 import { itemFiles, plain } from './history'
 import { labels, moves, statusText } from './model'
 import { requireValue, type ReadCli, type Row } from './cli'
@@ -12,11 +13,16 @@ function rows(v: unknown): Row[] {
 }
 const dispatchId=(v:unknown):v is string=>typeof v==='string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(v)
 // The link remains anchored to its first dispatch. On follow-up latest is an ID,
-// never progress text. Both the detail reader and status lookup use the live ID.
-const dispatches=(item:Row):Row[]=>rows(item.links??[]).filter(l=>l.kind==='dispatch').map(l=>{
-  const next=typeof l.latest==='string' && l.latest.startsWith('ctx_')
+// never progress text. A closed item may point at another item's live assignment.
+export const dispatches=(item:Row):Row[]=>rows(item.links??[]).filter(l=>l.kind==='dispatch').map(l=>{
+  const next=typeof l.latest==='string' && l.latest.startsWith('ctx_') && l.latest!==l.ref
+  const ended=['done','canceled'].includes(item.status)
+  const replaced=next && item.links.some((other:Row)=>other.kind==='dispatch' && other.ref===l.latest && (!other.host || other.host==='local'))
+  if (next && (ended || replaced) || ended && l.state==='working')
+    return {kind:l.kind,origin:l.ref,ref:l.ref,host:l.host,agent:l.agent,state:'historical',title:'历史派发',historical:true}
   const ref=next ? dispatchId(l.ref) && dispatchId(l.latest)?l.latest:'' : l.ref
-  return {...l,ref,origin:l.ref,latest:next?null:l.latest}
+  if (next) return {origin:l.ref,ref,host:l.host,agent:l.agent,state:l.state,title:'续派记录',redirect:true,startedAt:l.startedAt,settledAt:l.settledAt}
+  return {...l,ref,origin:l.ref,latest:l.latest===l.ref?null:l.latest}
 })
 const shortState = (s: unknown) => text(s, 64).replaceAll('-', '_')
 const waiting = (item: Row) => text(item.wait?.note || item.wait?.reason || item.wait)
@@ -24,30 +30,36 @@ const waiting = (item: Row) => text(item.wait?.note || item.wait?.reason || item
 function brief(item: Row): Brief {
   const workers = dispatches(item)
   const status = shortState(item.status)
+  const closed=['done','canceled'].includes(status)
   const latest = workers.filter(w=>w.state==='working' && w.latest)
     .sort((a,b)=>time(b.latest.at)-time(a.latest.at))[0]?.latest
   requireValue(time(item.number) && text(item.title) && status)
   return {
+    created:time(item.createdAt),closed:closed?time(item.closedAt):0,
+    searchWorkers:workers.flatMap((w,index)=>(!w.host||w.host==='local') && dispatchId(w.ref)?[{ref:w.ref,index}]:[]),
     number: item.number, status, version: time(item.version), title: text(item.title, 3000),
     updated: time(item.lastActivityAt || item.updatedAt),
     chatId: validChat(item.chat?.id) ? item.chat.id.replace(/^(?:chat:)?(?:orca_session_id:)?/i,'') : undefined,
     homeChat: item.chat?.kind==='home',
-    preview: text(item.question?.decisions?.[0]?.question || item.question?.gist ||
-      item.question?.text || waiting(item) || latest?.text || latest?.note || latest ||
-      item.closeNote?.text || item.description, 160),
+    revision:JSON.stringify([time(item.version),item.lastEventId,status,time(item.lastActivityAt||item.updatedAt)]),
+    direct:[...new Set(workers.filter(w=>(!w.host||w.host==='local') && dispatchId(w.origin)).map(w=>String(w.origin)))],
+    preview: short(initial(item) || (!closed && (latest?.text || latest?.note || latest || item.description)),item.title),
     origins:Object.fromEntries(workers.filter(w=>dispatchId(w.ref) && w.origin!==w.ref).map(w=>[w.ref,w.origin])),
-    refs: [...new Set(workers.filter(w => w.state === 'working' && (!w.host || w.host === 'local') &&
+    refs: [...new Set(workers.filter(w => !closed && w.state === 'working' && (!w.host || w.host === 'local') &&
       typeof w.ref === 'string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(w.ref)).map(w => String(w.ref)))],
     readableWorker: workers.map((w,index)=>({w,index})).find(({w})=>
       (!w.host || w.host==='local') && typeof w.ref==='string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(w.ref))?.index??false,
-    workerCount: workers.length, active: workers.filter(w => w.state === 'working').length,
+    workerCount: workers.length, active: workers.filter(w => !closed && w.state === 'working').length,
     settled:workers.length>0 && workers.every(w=>w.state==='completed' && time(w.settledAt)),
-    executors:workers.flatMap((w,index)=>w.state==='working' && (!w.host || w.host==='local') &&
+    executors:workers.flatMap((w,index)=>!closed && w.state==='working' && (!w.host || w.host==='local') &&
       typeof w.ref==='string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(w.ref) ?
       [{ref:w.ref,agent:text(w.agent,48)||'执行者',index}]:[])
   }
 }
 
+export function eventOrder(a:Row,b:Row){
+  return time(a.at)-time(b.at) || String(a.id||'').localeCompare(String(b.id||''),'en',{numeric:true})
+}
 function detail(item: Row, activity: Row[], writable: boolean): Detail {
   const q = item.question
   const decisions = rows(q?.decisions ?? [])
@@ -163,7 +175,7 @@ export function createAdapter(run: ReadCli, recent?: Bot[]) {
   }
   async function show(target: Target) {
     requireValue(time(target.number))
-    const bot = await lookup(target.bot)
+    const bot = await lookup(target.bot,recent)
     const result = await run('item', 'show', String(target.number))
     const item = result.item
     requireValue(item?.owner?.botId === bot.id && item.number === target.number, '事项与当前 Bot 不匹配，请刷新。')
@@ -187,10 +199,17 @@ export function createAdapter(run: ReadCli, recent?: Bot[]) {
   }
   return {
     directory, list, show, lookup:(id:string)=>lookup(id,recent),
+    source:show,
+    async summarize(target: Target & {revision:string}) {
+      const source=await show(target)
+      requireValue(brief(source.item).revision===target.revision)
+      return digest(source)
+    },
     async read(target: Target) {
       const { item, events } = await show(target)
       const data=detail(item, events, !item.question && moves(shortState(item.status)).length > 0 && await ownChat(item))
       data.files=await itemFiles({item,events})
+      data.digest=await digest({item,events},data.files)
       return data
     },
     async conversation(target: HistoryTarget) {
@@ -202,14 +221,17 @@ export function createAdapter(run: ReadCli, recent?: Bot[]) {
         '无法核实原会话，请重新打开详情。')
       return result
     },
-    async activity(target:Target & {version:number;offset:number}):Promise<ActivityPage> {
+    async activity(target:Target & {version:number;offset:number;sourceAt?:number;event?:string}):Promise<ActivityPage> {
       const {item,events}=await show(target)
       requireValue(item.version===target.version && time(target.version),'事项已变化，请重新打开详情。')
       const names:Record<string,string>={made:'创建事项',commented:'评论',linked:'添加关联',status:'状态变化',edited:'编辑事项'}
       const parts:ActivityPage['parts']=[]
-      for (const e of events.sort((a,b)=>time(a.at)-time(b.at))) {
+      const positions:number[]=[]
+      for (const e of events.sort(eventOrder)) {
+        if(e.hidden||e.private||e.internal||e.presentation||e.data?.hidden||e.data?.private||e.data?.internal||e.data?.presentation)continue
+        if(target.event && target.event===e.id)positions.push(parts.length)
         const d=e.data??{}
-        const value=e.kind==='status' ? [d.from,d.to].filter(Boolean).map(s=>statusText(shortState(s))).join(' → ') :
+        const value=e.kind==='status' ? [d.from,d.to].filter(Boolean).map(s=>statusText(shortState(s))).join(' → ')+(typeof d.note==='string'?'\n'+d.note:'') :
           [d.text,d.note,d.title,d.description,d.doneMeans].filter(v=>typeof v==='string' && v).join('\n\n')
         const kind=Object.hasOwn(names,e.kind)?names[e.kind]:'事项动态'
         let pos=0
@@ -220,18 +242,39 @@ export function createAdapter(run: ReadCli, recent?: Bot[]) {
           pos=end
         } while (pos<value.length)
       }
-      const offset=target.offset
+      if(target.event)requireValue(positions.length===1,'原活动已变化，请重新打开事项。')
+      const matches=target.event?positions:target.sourceAt?parts.flatMap((p,n)=>p.at===target.sourceAt && p.kind==='评论' && !p.continued?[n]:[]):[]
+      const anchor=matches.length===1?matches[0]:undefined
+      const offset=anchor===undefined?target.offset:Math.floor(anchor/10)*10
       requireValue(Number.isSafeInteger(offset) && offset>=0 && offset<=parts.length)
-      return {parts:parts.slice(offset,offset+10),next:offset+10<parts.length?offset+10:0,total:parts.length}
+      return {offset,anchor,parts:parts.slice(offset,offset+10),next:offset+10<parts.length?offset+10:0,total:parts.length}
     },
     async execution(target: DispatchTarget) {
-      const {item} = await show(target)
+      const {item,events} = await show(target)
       const links=dispatches(item).filter(w=>w.ref===target.ref)
       requireValue(item.version===target.version && time(target.version) &&
         typeof target.ref==='string' && /^ctx_[A-Za-z0-9_-]{1,120}$/.test(target.ref) &&
         links.length===1 && (!links[0].host || links[0].host==='local'),
         '无法核实本机执行任务归属，请重新打开详情。')
-      return links[0]
+      const link=links[0]
+      if(link.historical || link.redirect) {
+        link.open=item.status==='in_progress'
+        link.tip=item.links.find((l:Row)=>l.kind==='dispatch' && l.ref===link.ref)?.latest
+        link.periods=events.filter(e=>e.kind==='status' && time(e.at)).map(e=>({at:e.at,from:e.data?.from,to:e.data?.to}))
+      }
+      return link
+    },
+    async focusHome(target:{bot:string;chatId:string}){
+      const bot=await lookup(target.bot)
+      const message='无法核对当前主聊，请刷新。'
+      requireValue(bot.hasHome && bot.chatCount===1 && validChat(target.chatId),message)
+      const r=await run('chats','--bot',bot.name)
+      const current=rows(r.chats).filter(c=>c.closed===false)
+      requireValue(!r.nextCursor && !r.truncated && r.bot===bot.name && current.length===1 && current[0].home===true &&
+        validChat(current[0].id) && current[0].id.replace(/^(?:chat:)?(?:orca_session_id:)?/i,'')===target.chatId,message)
+      const opened=await run('chats','open',current[0].id,'--bot',bot.name,'--focus')
+      requireValue(opened.focused!==false && opened.opened!==false,'未能切换到主聊。')
+      return true
     },
     async open(target: Target & {chatId?:string}) {
       const { bot, item } = await show(target)

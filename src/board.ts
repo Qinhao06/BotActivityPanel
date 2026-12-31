@@ -1,3 +1,4 @@
+import { ExploreState,byDate,digestOf,itemMatch } from './stream'
 import type { ReadCause, ReadObserver } from './lifecycle'
 import type { PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca'
 import { moves, labels } from './model'
@@ -6,7 +7,7 @@ import type { Detail, Directory, Brief, Result, Inventory, Bot, Workspace, Proje
 export type Requests = {pulse?:(signal?:AbortSignal)=>Promise<Result<string>>; resolveChats?:(input:{bot:string},signal?:AbortSignal)=>Promise<PluginRequestOutput<'resolveChats'>>} & { [K in 'inventory'|'directory'|'dispatch'|'list'|'detail'|'change'|'openChat']: (input: PluginRequestInput<K>, signal?: AbortSignal) => Promise<PluginRequestOutput<K>> }
 export type Entry = Brief & { bot: string }
 export type Stats = Bot & { rows: Entry[]; issue: string; chat: string; chatIssue: string; lastChat?: string; stale?:boolean }
-type Context = { filter:string; keyword:string; tools:boolean; pageIndex:number; beforeSearch?:{filter:string;page:number} }
+type Context = { explicit:boolean; filter:string; keyword:string; tools:boolean; pageIndex:number; beforeSearch?:{filter:string;page:number} }
 export const itemFilters:Record<string,string>={open:'待办',all:'全部事项',closed:'已结束',...labels}
 export const sessionFilters:Record<string,string>={open:'全部会话',working:'执行中',waiting:'等待输入',done:'已结束',idle:'空闲',unknown:'待核实'}
 export function sessionState(state:string) {
@@ -43,12 +44,37 @@ export function count(n: number, partial: boolean) {
   return partial ? n ? '≥'+n : '—' : String(n)
 }
 export class Board {
+  readonly explore=new ExploreState()
+  readonly lines=new Map<string,{data:import('./protocol').Lines;full:boolean;at:number}>()
+  spotlight?:Entry
+  explicit=false
+  get dynamic(){return !this.projectMode && !this.explicit && this.filter==='open' && !this.keyword && !this.explore.library}
+  readonly digests=new Map<string,NonNullable<Brief['digest']>>()
+  digestKey(i:Entry) { return JSON.stringify([i.bot,i.number,i.revision]) }
   directory?: Directory
   inventory?: Inventory
   bots: Stats[] = []
   projects: Project[] = []
   private lastFull=0
-  linkIssues:string[]=[]
+  private reports:{owners:Entry[];reason:string}[]=[]
+  get linkIssues(){
+    return this.reports.flatMap(({owners,reason})=>{
+      const rows=owners.filter(i=>this.scope.some(b=>b.id===i.bot))
+      return rows.length?[rows.map(i=>'#'+i.number).join('、')+' 派发 · '+reason]:[]
+    })
+  }
+  get scopeFailure(){
+    if(!this.syncIssue) return false
+    if(!this.bot && !this.metric) return true
+    if(this.projectMode) return !this.inventory || this.inventory.incomplete
+    return !!this.directoryIssue || this.scope.some(b=>b.issue||b.stale) || !!this.expanded && !!this.detailIssue
+  }
+  detailIssue=''
+  activeHome(bot?:Stats) {
+    if(!bot?.hasHome || bot.chat!=='忙碌' || bot.chatCount!==1 || bot.stale) return
+    const ids=this.inventory?.homes.find(h=>h.bot===bot.name)?.working
+    return ids?.length===1 && /^[a-z0-9][a-z0-9_-]{1,127}$/i.test(ids[0]) ? ids[0]:undefined
+  }
   home() {
     this.metric=this.bot=''
     this.saved=this.context=undefined
@@ -75,10 +101,10 @@ export class Board {
     this.collapse()
     if (saved) Object.assign(this,saved)
     if (!key || toggle) return
-    const {bot,filter,keyword,tools,pageIndex,beforeSearch}=this
+    const {bot,filter,keyword,tools,pageIndex,beforeSearch,explicit}=this
     this.bot=''
     this.reset()
-    this.saved={bot,filter,keyword,tools,pageIndex,beforeSearch}
+    this.saved={explicit,bot,filter,keyword,tools,pageIndex,beforeSearch}
     this.metric=key
   }
   readonly openProjects = new Set<string>()
@@ -121,11 +147,12 @@ export class Board {
     if (!query) return this.rows
     const number = /^#?\d+$/.test(query) ? Number(query.replace('#','')) : undefined
     return this.rows.filter(i=>number!==undefined ? i.number===number :
-      [i.title,'#'+i.number,i.preview,this.name(i.bot)].some(t=>t.toLowerCase().includes(query)))
+      itemMatch(i,digestOf(this,i),query,this.name(i.bot)))
   }
   beforeSearch?:{filter:string;page:number}
   search(value:string) {
     this.collapse()
+    this.explore.library=''
     const numeric=(s:string)=>/^#?\d+$/.test(s.trim())
     if (!value.trim()) {
       this.keyword=''
@@ -184,10 +211,11 @@ export class Board {
     for (const i of this.rows) if (Object.hasOwn(labels,i.status)) counts[i.status]++
     return counts
   }
+  get candidates(){return this.rows.filter(i=>inFilter(i,this.filter))}
   get visible() {
     const rank = (s:string) => { const i = priority.indexOf(s); return i < 0 ? priority.length : i }
     return this.matches.filter(i=>inFilter(i,this.filter))
-      .sort((a,b)=>rank(a.status)-rank(b.status) || b.updated-a.updated || b.number-a.number)
+      .sort((a,b)=>this.dynamic? rank(a.status)-rank(b.status) || byDate(a,b):byDate(a,b))
   }
   name(id:string) { return this.bots.find(x=>x.id===id)?.name ?? '' }
   links(w: Workspace) { return this.spaces.get(w.id) ?? [] }
@@ -238,7 +266,7 @@ export class Board {
   }
   get allowed() {
     const d = this.detail
-    return d && !d.context && !d.decisions.length && !this.error && !this.syncIssue && !this.detailFailed ? moves(d.status) : []
+    return d && !d.context && !d.decisions.length && !this.error && !this.scopeFailure && !this.detailFailed ? moves(d.status) : []
   }
   private async run(note: string, fn: () => Promise<void>) {
     if (this.busy) return
@@ -262,12 +290,16 @@ export class Board {
     }
   }
   collapse() {
+    this.spotlight=undefined
     this.expanded = 0
     this.owner = ''
+    this.detailIssue=''
     this.detail = undefined
     this.pending = this.error = this.notice = ''
   }
   reset() {
+    this.explicit=false
+    this.explore.library=''
     this.beforeSearch=undefined
     this.collapse()
     this.filter = 'open'
@@ -307,7 +339,7 @@ export class Board {
     // calibration deadline. Non-frame clients retain their own stale guard.
     let light=false
     if (probe && this.api.pulse && this.inventory?.pulse && this.directory && !this.syncIssue &&
-        !this.linkIssues.length && (!!this.observer || Date.now()-this.lastFull<25_000)) {
+        !this.reports.length && (!!this.observer || Date.now()-this.lastFull<25_000)) {
       try {
         const pulse=await this.api.pulse(signal)
         light=pulse.ok && pulse.data===this.inventory.pulse
@@ -402,22 +434,39 @@ export class Board {
       b.chatIssue=b.chat==='未知' ? b.lastChat ? '上次'+b.lastChat+'（已过期）' :
         !states?.length ? '暂无会话状态' : states.length!==b.chatCount ? '会话覆盖不全' : '会话状态待核实' : ''
     }
+    // Resolve only after every bot and page has joined the snapshot. A projected
+    // latest never outranks a direct declaration, including a closed declaration.
+    const claims=new Map<string,Entry[]>()
+    for (const i of bots.flatMap(b=>b.rows)) for(const ref of i.direct??i.refs?.filter(r=>!i.origins?.[r])??[])
+      claims.set(ref,[...(claims.get(ref)??[]),i])
     const refs = new Map<string,Entry[]>()
     for (const b of bots) for (const i of b.rows) {
+      const held=(i.refs??[]).filter(ref=>i.origins?.[ref] && claims.has(ref))
+      if(held.length) {
+        i.refs=i.refs?.filter(ref=>!held.includes(ref))
+        i.executors=i.executors?.filter(w=>!held.includes(w.ref))
+        i.active=Math.max(0,i.active-held.length)
+      }
       for (const ref of i.refs ?? []) refs.set(ref,[...(refs.get(ref) ?? []), i])
     }
     const projects = inventory?.projects ?? []
     const ids = new Set(projects.flatMap(p=>p.spaces.map(w=>w.id)))
-    const linkIssues:string[]=[]
+    const reports:typeof this.reports=[]
     const linkFailures=new Set<string>()
+    for(const [ref,owners] of claims) if(owners.length>1) {
+      reports.push({owners,reason:'多个事项直接声明同一派发，已停止关联。'})
+      linkFailures.add(ref)
+    }
     let changed=false
     await pool([...refs],async ([ref,rows]) => {
-      if (signal.aborted) return
+      if (signal.aborted || linkFailures.has(ref)) return
       try {
         const origins=new Set(rows.map(i=>i.origins?.[ref]||ref))
-        if (origins.size!==1) throw new PanelError('派发来源冲突，已停止关联。')
+        if (origins.size!==1 || rows.length!==1) throw new PanelError('派发来源冲突，已停止关联。')
+        if (!freshDirectory || bots.some(b=>b.issue||b.stale)) throw new PanelError('事项列表不完整，无法核对归属。')
         const origin=[...origins][0]
-        const lookup=async()=>unwrap(await this.api.dispatch(origin===ref?{ref}:{ref,origin},signal))
+        const excluded=[...claims.keys()].filter(k=>k!==origin)
+        const lookup=async()=>unwrap(await this.api.dispatch(origin===ref?{ref}:{ref,origin,excluded},signal))
         let info:DispatchInfo
         try { info=await lookup() }
         catch (error) {
@@ -440,7 +489,8 @@ export class Board {
           code==='invalid_request'||code==='invalid_params'?'派发请求格式不兼容':code==='action_failed'?'插件未完成派发查询':
           code==='unknown_method'?'请重新打开插件':'面板暂时未收到执行状态'
         linkFailures.add(ref)
-        linkIssues.push(rows.map(i=>'#'+i.number).join('、')+' 派发 · '+reason)
+        reports.push({owners:rows,reason})
+        if (/归属|冲突/.test(reason)) return
         const old=this.dispatches.get(ref)
         if (old) dispatches.set(ref,{...old,state:'unknown',stale:true})
         for (const [id,previous] of this.spaces) {
@@ -484,11 +534,12 @@ export class Board {
     }
     this.pageIndex = Math.min(this.pageIndex,Math.max(0,Math.ceil(this.visible.length/this.size)-1))
     this.loaded = true
-    this.linkIssues=linkIssues
+    this.reports=reports
+    this.detailIssue=detailIssue
     this.linkFailures=linkFailures
     this.syncIssue = failed || detailIssue ? '部分同步失败' : ''
-    if (this.syncIssue || this.detailFailed) this.pending = ''
-    if (!this.syncIssue && !linkIssues.length && !light) this.synced=this.lastFull=Date.now()
+    if (this.scopeFailure || this.detailFailed) this.pending = ''
+    if (!this.syncIssue && !light) this.synced=this.lastFull=Date.now()
     if (changed || light && detail && detail.version!==bots.find(x=>x.id===bot)?.rows.find(i=>i.number===number)?.version)
       this.deferred=true
   }
@@ -535,7 +586,7 @@ export class Board {
       if (controller !== this.controller) return
       this.controller = this.flight = undefined
       this.checking = this.syncing = false
-      this.observer?.finish(!controller.signal.aborted && !this.syncIssue && !this.linkIssues.length)
+      this.observer?.finish(!controller.signal.aborted && !this.syncIssue)
       if (this.paused || this.busy) return
       this.render()
       if (this.deferred) return this.refresh(true)
@@ -549,7 +600,7 @@ export class Board {
     this.collapse()
     if (!this.bot) {
       const {filter,keyword,tools,pageIndex} = this
-      this.context = {filter,keyword,tools,pageIndex,beforeSearch:this.beforeSearch}
+      this.context = {explicit:this.explicit,filter,keyword,tools,pageIndex,beforeSearch:this.beforeSearch}
     }
     this.bot = bot
     this.reset()
@@ -563,6 +614,8 @@ export class Board {
     if (!Object.hasOwn(this.filters,status)) return
     this.collapse()
     this.pageIndex = 0
+    this.explicit=true
+    this.explore.library=''
     this.filter = status
   }
   decisions(bot:string) {
@@ -575,9 +628,10 @@ export class Board {
     this.collapse()
     this.pageIndex = Math.max(0,Math.min(this.pageIndex+(next?1:-1),Math.ceil(this.visible.length/this.size)-1))
   }
-  expand(number: number, bot = this.bot || this.visible.find(i=>i.number===number)?.bot || '') {
+  expand(number: number, bot = this.bot || this.visible.find(i=>i.number===number)?.bot || '',focus?:Entry) {
     if (this.busy) return Promise.resolve()
     this.collapse()
+    this.spotlight=focus
     this.expanded = number
     this.owner = bot
     return this.enter()

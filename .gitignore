@@ -17,6 +17,7 @@
 !/scripts/bundle.py
 !/docs/board.png
 !/docs/project.png
+!/docs/timeline.png
 !/src/adapter.ts
 !/src/avatar.ts
 !/src/board.ts
@@ -43,3 +44,13 @@
 !/src/panel.test.ts
 !/src/refresh.test.ts
 !/src/worker.test.ts
+!/src/digest.ts
+!/src/explore.ts
+!/src/lineage.ts
+!/src/stream.ts
+!/src/checksum.test.ts
+!/src/digest.test.ts
+!/src/lineage.test.ts
+!/src/sample.ts
+!/src/segments.test.ts
+!/src/stream.test.ts

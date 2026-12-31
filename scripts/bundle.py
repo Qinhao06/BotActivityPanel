@@ -7,10 +7,10 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = """
-adapter avatar board cli diagnostics execution history inventory lifecycle local
-model navigation panel picker protocol reader styles view worker
+adapter avatar board cli diagnostics digest execution explore history inventory lifecycle lineage local
+model navigation panel picker protocol reader stream styles view worker
 """.split()
-FILES = ["LICENSE", "README.md", "orca-plugin.json", "docs/board.png", "docs/project.png"] + [f"src/{m}.ts" for m in MODULES]
+FILES = ["LICENSE", "README.md", "orca-plugin.json", "docs/board.png", "docs/project.png", "docs/timeline.png"] + [f"src/{m}.ts" for m in MODULES]
 
 
 def main():
