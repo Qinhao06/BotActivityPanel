@@ -1,8 +1,18 @@
 # BotActivityPanel · Bot 执行看板
 
+<a href="https://orca.dev/plugins/qinhao06/botactivitypanel"><img src="docs/install.png" alt="在 Orca 中查看并安装 Bot 执行看板" width="268"></a>
+
+[免终端图文安装](docs/INSTALL.md) · [从 ZIP 安装](https://github.com/Qinhao06/BotActivityPanel/releases/latest) · [Orca 社区目录](https://orca.dev/plugins/qinhao06/botactivitypanel)
+
+点上方按钮，在目录页选择 **Open in Orca**，再核对插件、版本和权限。社区插件未经人工审核，安装需要你确认完全访问权限。若无法唤起应用，在 Orca 设置 → 插件 → 添加插件 → 从 Git 网址粘贴下面的地址。
+
+```text
+https://github.com/Qinhao06/BotActivityPanel.git
+```
+
 在 Orca 侧栏看哪些 Bot 等你决定、哪些工作正在进行、最近交付了什么。展开事项可沿时间线看派发与子任务，或用原话查找对话。
 
-[下载 v1.15.1](https://github.com/Qinhao06/BotActivityPanel/releases/tag/v1.15.1) · [与 v1.12.1 对比](https://github.com/Qinhao06/BotActivityPanel/compare/v1.12.1...v1.15.1) · [MIT 许可](LICENSE)
+[下载 v1.15.2](https://github.com/Qinhao06/BotActivityPanel/releases/tag/v1.15.2) · [与 v1.12.1 对比](https://github.com/Qinhao06/BotActivityPanel/compare/v1.12.1...v1.15.2) · [MIT 许可](LICENSE)
 
 | 动态与待办 | 项目会话 | 事项时间线 |
 | --- | --- | --- |
@@ -10,16 +20,20 @@
 
 三张截图均来自仓库内的模拟预览，人物、项目和文件均为虚构示例。
 
-## v1.15.1 更新
+## v1.15.2 更新
 
-与上一个公开版本 v1.12.1 相比，本次更新保留原有权限，主要改进了以下操作。
+新增社区目录封面、预览、安装入口和[图文指南](docs/INSTALL.md)，补齐可复验的标签发布流程。原有执行逻辑与权限不变。目录同步可能晚于 GitHub，指定版本可用发布页链接。
+
+### 从 v1.12.1 升级
+
+与 v1.12.1 相比，本次更新保留原有权限，主要改进了以下操作。
 
 - **看结果**。动态页优先显示待决定、等待和进行中的工作。没有待办时仍可回看最近完成的摘要与交付。「交付与附件」支持按类型筛选和回到原事项，区分当前交付、图片、相关材料和旧版，配套的 SHA-256 文件跟随同版 ZIP。
 - **找原话**。跨页查找事项标题、摘要、附件名和可读的会话正文，支持连续中文及中英文混合短语。点消息片段定位，返回时继续原来的筛选和阅读位置。
 - **看谁在做**。事项时间线自上而下从早到晚，交织主线、并行派发、子 Worker 和完成记录。点可读节点查看对应执行对话。续派记录按轮次区分，不计作新子任务。首页最近完成仍按结束时间倒序显示。
 - **切换项目**。项目名与状态点相邻，窄栏按整个项目换行，长名称可悬停查看。项目页也能回看历次事项。
 
-## 安装与升级
+## 命令行安装与升级（可选）
 
 需要 **Orca 1.4.319 或更高版本**，并能使用对应的本机 Orca CLI。主要在 macOS 验证。运行时由 Orca 加载 TypeScript，无需安装 npm 依赖。
 
@@ -28,7 +42,7 @@
 ### 从 GitHub 安装
 
 ```sh
-orca plugin install Qinhao06/BotActivityPanel@v1.15.1 --json
+orca plugin install Qinhao06/BotActivityPanel@v1.15.2 --json
 ```
 
 也可以省略版本，让 Orca 选择最新的正式版本标签。安装需要 Git 能读取此公开仓库。Orca 从仓库所有者 Qinhao06 推导发布者。首次安装会要求确认代码执行权限。请先阅读下方说明，核对来源、版本、权限及代码，再自行决定是否执行本机返回的 `error.data.command`。不要复用其他机器或旧版本的批准指纹。
@@ -43,11 +57,11 @@ orca plugin update qinhao06.bot-activity --json
 
 ### 从发行包安装
 
-从 [Release](https://github.com/Qinhao06/BotActivityPanel/releases/tag/v1.15.1) 下载 `bot-activity-1.15.1.zip` 和同名的 `.zip.sha256` 文件，放进同一个空目录。校验显示 OK 后再解压，选择包含 `orca-plugin.json` 的目录。
+从 [Release](https://github.com/Qinhao06/BotActivityPanel/releases/tag/v1.15.2) 下载 `bot-activity-1.15.2.zip` 和同名的 `.zip.sha256` 文件，放进同一个空目录。校验显示 OK 后再解压，选择包含 `orca-plugin.json` 的目录。
 
 ```sh
-shasum -a 256 -c bot-activity-1.15.1.zip.sha256
-unzip bot-activity-1.15.1.zip
+shasum -a 256 -c bot-activity-1.15.2.zip.sha256
+unzip bot-activity-1.15.2.zip
 orca plugin inspect ./bot-activity --json
 orca plugin install ./bot-activity --json
 ```
@@ -80,6 +94,8 @@ orca plugin install ./bot-activity --json
 
 ## 开发与验证
 
+维护者请参阅[发布步骤与失败处理](https://github.com/Qinhao06/BotActivityPanel/blob/main/docs/RELEASING.md)。
+
 建议 Node.js 22、npm 10、Python 3.10+ 和支持插件命令的 Orca CLI。仓库根目录就是插件目录。首次安装开发依赖可能需要联网。已有完整 npm 缓存时，首步可使用 `npm ci --offline --ignore-scripts --no-audit --no-fund`。
 
 ```sh
@@ -92,7 +108,7 @@ npm run bundle
 
 - `npm test` 运行 Orca 的清单校验、模拟测试和插件检查。测试不要求个人 Bot、真实事项或会话历史。HTML 视图仍需通过预览或宿主检查。
 - `npm run preview` 会打印本机回环地址。打开该地址查看浅色样例，在末尾加 `?dark` 查看深色。预览使用模拟接口，不连接实际 Bot，不执行宿主跳转。按 Ctrl+C 结束。
-- `npm run bundle` 使用 Python 标准库生成 `dist/` 下的安装 ZIP 与 SHA-256 文件。只包含清单、运行源码、说明、模拟截图和许可证。固定顺序和时间戳，便于复建校验。
+- `npm run bundle` 使用 Python 标准库生成 `dist/` 下的安装 ZIP 与 SHA-256 文件。只包含清单、运行源码、安装说明、图标、模拟截图和许可证。固定顺序和时间戳，便于复建校验。
 - 代码按职责划分。面板入口在 `src/panel.ts`，界面和筛选在 `view.ts`、`board.ts`，摘要和交付分类在 `digest.ts`，检索在 `explore.ts`，派发关系在 `lineage.ts`，刷新在 `lifecycle.ts`，本机接口从 `worker.ts` 进入。提交前检查 `.gitignore` 白名单，新增运行模块时还需更新打包清单。请勿提交本机配置、头像、记录或真实截图。
 
 ## 许可

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-activity",
   "name": "Bot 执行看板",
-  "version": "1.15.1",
-  "description": "汇总本机 Bot 头像、会话数、项目执行者与跨 Bot 事项，查看详情并前往所属会话。",
+  "version": "1.15.2",
+  "description": "在 Orca 侧栏查看本机 Bot 待办、项目进度和最近交付，沿子任务时间线阅读执行记录，按原话查找对话。",
   "engines": {
     "orca": ">=1.4.319"
   },
@@ -37,6 +37,24 @@
     },
     {
       "kind": "agent:read"
+    }
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/Qinhao06/BotActivityPanel",
+  "homepage": "https://github.com/Qinhao06/BotActivityPanel",
+  "icon": "docs/icon.png",
+  "cover": {
+    "path": "docs/cover.png",
+    "alt": "Bot 执行看板中的待决定事项和进行中的图鉴项目（虚构演示）"
+  },
+  "screenshots": [
+    {
+      "path": "docs/preview.png",
+      "alt": "浅色动态页和深色任务时间线，展示派发及校对子任务（虚构演示）"
+    },
+    {
+      "path": "docs/projects.png",
+      "alt": "项目切换条与纸上花园的两个工作区（虚构演示）"
     }
   ]
 }

@@ -10,7 +10,9 @@ MODULES = """
 adapter avatar board cli diagnostics digest execution explore history inventory lifecycle lineage local
 model navigation panel picker protocol reader stream styles view worker
 """.split()
-FILES = ["LICENSE", "README.md", "orca-plugin.json", "docs/board.png", "docs/project.png", "docs/timeline.png"] + [f"src/{m}.ts" for m in MODULES]
+DOCS = "INSTALL.md board.png project.png timeline.png icon.png cover.png preview.png projects.png install.png git.png folder.png access.png".split()
+FILES = (["LICENSE", "README.md", "orca-plugin.json"] +
+         [f"docs/{name}" for name in DOCS] + [f"src/{m}.ts" for m in MODULES])
 
 
 def main():
